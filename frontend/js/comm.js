@@ -1934,8 +1934,35 @@ function getEligibleBusTrainees() {
 const juncture = busState.currentJuncture;
 if(!juncture) return [];
 
-const participants = commAttData.participants || [];
-return participants.filter(p => !(commAttData.attendance['__GONE_HOME__'] && commAttData.attendance['__GONE_HOME__'][p.name] === true));
+let participants = commAttData.participants || [];
+
+participants = participants.filter(p => !(commAttData.attendance['__GONE_HOME__'] && commAttData.attendance['__GONE_HOME__'][p.name] === true));
+
+let matchMeet = false;
+let matchDismiss = false;
+let rawLocName = juncture;
+
+if (juncture.startsWith('Meeting: ')) {
+matchMeet = true;
+rawLocName = juncture.substring(9);
+} else if (juncture.startsWith('Dismissal: ')) {
+matchDismiss = true;
+rawLocName = juncture.substring(11);
+} else {
+const defaultJunc = (commAttData.busJunctures || []).find(b => b.name === juncture);
+if (defaultJunc) {
+if (defaultJunc.type === 'meet') matchMeet = true;
+else matchDismiss = true;
+}
+}
+
+if (matchMeet) {
+return participants.filter(p => String(p.meetingLoc).toLowerCase() === rawLocName.toLowerCase());
+} else if (matchDismiss) {
+return participants.filter(p => String(p.dismissalLoc).toLowerCase() === rawLocName.toLowerCase());
+}
+
+return participants;
 }
 
 function renderBusLists() {
