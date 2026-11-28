@@ -114,8 +114,40 @@ function togglePasswordVisibility(inputId) {
 }
 
 // --- OVERLAY LOGIC ---
+function ensureFullPageOverlay() {
+ let overlay = document.getElementById('fullPageOverlay');
+ if (overlay) return overlay;
+ overlay = document.createElement('div');
+ overlay.id = 'fullPageOverlay';
+ overlay.className = 'fixed inset-0 z-[110] bg-white/90 dark:bg-black/95 backdrop-blur-sm hidden flex flex-col items-center justify-center p-4 transition-opacity duration-300';
+ overlay.innerHTML = `
+  <div id="overlayLoading" class="flex flex-col items-center">
+   <div class="w-16 h-16 border-4 border-blue-500/30 border-t-blue-500 rounded-full animate-spin mb-4"></div>
+   <h2 id="overlayLoadingText" class="text-xl font-bold text-gray-900 dark:text-white animate-pulse">Saving...</h2>
+  </div>
+  <div id="overlaySuccess" class="hidden flex flex-col items-center text-center scale-100 transition-transform">
+   <div class="w-20 h-20 bg-green-500 rounded-full flex items-center justify-center mb-6 shadow-[0_0_30px_rgba(34,197,94,0.4)]">
+    <i class="fa-solid fa-check text-4xl text-white"></i>
+   </div>
+   <h2 class="text-2xl font-bold text-gray-900 dark:text-white mb-2">Success!</h2>
+   <p id="overlaySuccessText" class="text-gray-600 dark:text-gray-300 mb-8 max-w-xs text-sm">Operation completed.</p>
+   <button onclick="closeOverlay()" class="bg-gray-100 dark:bg-zinc-800 hover:bg-gray-200 dark:hover:bg-zinc-700 text-gray-900 dark:text-white font-bold py-3 px-10 rounded-xl border border-gray-300 dark:border-zinc-700 shadow-lg transition-all transform hover:scale-105">Close</button>
+  </div>
+  <div id="overlayError" class="hidden flex flex-col items-center text-center">
+   <div class="w-20 h-20 bg-red-500 rounded-full flex items-center justify-center mb-6 shadow-[0_0_30px_rgba(239,68,68,0.4)]">
+    <i class="fa-solid fa-xmark text-4xl text-white"></i>
+   </div>
+   <h2 class="text-2xl font-bold text-gray-900 dark:text-white mb-2">Error</h2>
+   <p id="overlayErrorText" class="text-red-500 dark:text-red-400 mb-8 max-w-xs text-sm">Something went wrong.</p>
+   <button onclick="closeOverlay()" class="bg-gray-100 dark:bg-zinc-800 hover:bg-gray-200 dark:hover:bg-zinc-700 text-gray-900 dark:text-white font-bold py-3 px-10 rounded-xl border border-gray-300 dark:border-zinc-700 shadow-lg transition-all transform hover:scale-105">Close</button>
+  </div>
+ `;
+ document.body.appendChild(overlay);
+ return overlay;
+}
+
 function showOverlay(type, msg) {
- const overlay = document.getElementById('fullPageOverlay');
+ const overlay = ensureFullPageOverlay();
  if(!overlay) return;
  overlay.classList.remove('hidden');
 
@@ -149,7 +181,12 @@ function closeOverlay() {
 
 function showFlashMessage(elementId, message, type) { 
  const el = document.getElementById(elementId); 
- if(!el) return;
+ if(!el) {
+     if (typeof window.showToast === 'function') {
+         window.showToast(message, type === 'error' ? 'error' : 'success');
+     }
+     return;
+ }
  el.innerText = message; 
  el.classList.remove('hidden', 'bg-green-100', 'dark:bg-green-900/30', 'text-green-600', 'dark:text-green-400', 'border-green-200', 'dark:border-green-800', 'bg-red-100', 'dark:bg-red-900/30', 'text-red-600', 'dark:text-red-400', 'border-red-200', 'dark:border-red-800'); 
  if (type === 'success') { 
@@ -400,8 +437,10 @@ window.selectGlobalGroup = function(g) {
  window.closeGlobalGroupSelect();
 };
 
-window.selectGlobalNewGroup = function() {
- const g = prompt("Enter new Group Name or Number:");
+window.selectGlobalNewGroup = async function() {
+ const g = typeof window.showCustomPrompt === 'function'
+     ? await window.showCustomPrompt({ title: 'New Group', placeholder: 'e.g. 6 or A', confirmText: 'Add Group' })
+     : prompt("Enter new Group Name or Number:");
  if (g && g.trim()) {
      const clean = g.trim();
      if (!window.extractedActiveGroups.includes(clean)) {
@@ -440,7 +479,7 @@ function showPersonInfo(personObj) {
  let htmlContent = "";
 
  const nameStr = personObj.name || '-';
- const htmlSafeNameStr = nameStr.replace(/"/g, '&quot;');
+ const htmlSafeNameStr = window.escapeHtml(nameStr);
  const roleBadge = role === 'TRAINEE' 
  ? `<span class="bg-blue-50 text-blue-600 border border-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-800 px-1.5 py-0.5 rounded text-[10px] uppercase font-black tracking-wider shadow-sm">Trainee</span>`
  : `<span class="bg-teal-50 text-teal-600 border border-teal-200 dark:bg-teal-900/30 dark:text-teal-400 dark:border-teal-800 px-1.5 py-0.5 rounded text-[10px] uppercase font-black tracking-wider shadow-sm">Volunteer</span>`;
@@ -587,13 +626,42 @@ function showPersonInfo(personObj) {
      const dietary = ex.t_dietary || '-';
      const cgContact = ex.m_cg_contact || '-';
 
+     // Extract phone numbers for click-to-call / WhatsApp actions
+     let cgActionsHtml = '';
+     if (cgContact && cgContact !== '-' && cgContact.trim() !== '') {
+         const phoneMatches = cgContact.match(/(?:\+?\d[\d\s-]{6,14}\d)/g) || [];
+         const uniquePhones = [];
+         const seenDigits = new Set();
+         phoneMatches.forEach(raw => {
+             const digits = raw.replace(/[^\d+]/g, '');
+             const pureDigits = digits.replace(/\D/g, '');
+             if (pureDigits.length >= 8 && !seenDigits.has(pureDigits)) {
+                 seenDigits.add(pureDigits);
+                 const telHref = digits.startsWith('+') ? digits : (pureDigits.length === 8 ? `+65${pureDigits}` : `+${pureDigits}`);
+                 const waDigits = telHref.replace(/\D/g, '');
+                 uniquePhones.push({ display: raw.trim(), telHref, waDigits });
+             }
+         });
+         const jsSafeContact = window.escapeJsAttr(cgContact);
+         const phoneBtns = uniquePhones.map(ph => `
+             <a href="tel:${window.escapeHtml(ph.telHref)}" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-bold bg-green-100 hover:bg-green-200 dark:bg-green-900/40 dark:hover:bg-green-900/60 text-green-700 dark:text-green-300 border border-green-200 dark:border-green-800 transition-colors" title="Call ${window.escapeHtml(ph.display)}"><i class="fa-solid fa-phone"></i> Call${uniquePhones.length > 1 ? ' ' + window.escapeHtml(ph.display) : ''}</a>
+             <a href="https://wa.me/${window.escapeHtml(ph.waDigits)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-bold bg-emerald-100 hover:bg-emerald-200 dark:bg-emerald-900/40 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition-colors" title="WhatsApp ${window.escapeHtml(ph.display)}"><i class="fa-brands fa-whatsapp"></i> WhatsApp</a>
+         `).join('');
+         cgActionsHtml = `
+             <div class="flex flex-wrap gap-1.5 mt-2">
+                 ${phoneBtns}
+                 <button type="button" onclick="window.copyCgContact('${jsSafeContact}')" class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-bold bg-gray-100 hover:bg-gray-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-zinc-700 transition-colors"><i class="fa-regular fa-copy"></i> Copy</button>
+             </div>
+         `;
+     }
+
      if (meetFetch !== '-' && meetFetch !== '') {
          detailsHtml += `
          <div class="flex items-start gap-3 bg-gray-50 dark:bg-zinc-800/50 p-2.5 rounded-lg border border-gray-100 dark:border-zinc-800">
              <div class="w-8 h-8 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-500 shrink-0 mt-0.5"><i class="fa-solid fa-car-side"></i></div>
              <div class="flex-1 min-w-0">
                  <div class="text-[10px] uppercase tracking-wider font-bold text-gray-500 mb-0.5">Meeting Fetch</div>
-                 <div class="font-medium text-gray-900 dark:text-white break-words whitespace-pre-wrap">${meetFetch}</div>
+                 <div class="font-medium text-gray-900 dark:text-white break-words whitespace-pre-wrap">${window.escapeHtml(meetFetch)}</div>
              </div>
          </div>`;
      }
@@ -604,7 +672,7 @@ function showPersonInfo(personObj) {
              <div class="w-8 h-8 rounded-full bg-purple-100 dark:bg-purple-900/30 flex items-center justify-center text-purple-500 shrink-0 mt-0.5"><i class="fa-solid fa-car-side"></i></div>
              <div class="flex-1 min-w-0">
                  <div class="text-[10px] uppercase tracking-wider font-bold text-gray-500 mb-0.5">Dismissal Fetch</div>
-                 <div class="font-medium text-gray-900 dark:text-white break-words whitespace-pre-wrap">${disFetch}</div>
+                 <div class="font-medium text-gray-900 dark:text-white break-words whitespace-pre-wrap">${window.escapeHtml(disFetch)}</div>
              </div>
          </div>`;
      }
@@ -614,7 +682,7 @@ function showPersonInfo(personObj) {
          <div class="w-8 h-8 rounded-full bg-red-100 dark:bg-red-900/30 flex items-center justify-center text-red-500 shrink-0 mt-0.5"><i class="fa-solid fa-utensils"></i></div>
          <div class="flex-1 min-w-0">
              <div class="text-[10px] uppercase tracking-wider font-bold text-gray-500 mb-0.5">Dietary Restrictions</div>
-             <div class="font-medium text-gray-900 dark:text-white break-words whitespace-pre-wrap">${dietary}</div>
+             <div class="font-medium text-gray-900 dark:text-white break-words whitespace-pre-wrap">${window.escapeHtml(dietary)}</div>
          </div>
      </div>
 
@@ -622,7 +690,8 @@ function showPersonInfo(personObj) {
          <div class="w-8 h-8 rounded-full bg-green-100 dark:bg-green-900/30 flex items-center justify-center text-green-500 shrink-0 mt-0.5"><i class="fa-solid fa-phone"></i></div>
          <div class="flex-1 min-w-0">
              <div class="text-[10px] uppercase tracking-wider font-bold text-gray-500 mb-0.5">CG Contact</div>
-             <div class="font-medium text-gray-900 dark:text-white break-words whitespace-pre-wrap">${cgContact}</div>
+             <div class="font-medium text-gray-900 dark:text-white break-words whitespace-pre-wrap">${window.escapeHtml(cgContact)}</div>
+             ${cgActionsHtml}
          </div>
      </div>
      `;
@@ -639,7 +708,7 @@ function showPersonInfo(personObj) {
          <i class="fa-solid fa-triangle-exclamation text-yellow-600 dark:text-yellow-500 text-sm"></i>
          <span class="font-black text-yellow-800 dark:text-yellow-400 text-[10px] uppercase tracking-wider">Remarks</span>
      </div>
-     <p class="text-yellow-900 dark:text-yellow-100 text-sm whitespace-pre-wrap font-medium leading-relaxed">${remarks}</p>
+     <p class="text-yellow-900 dark:text-yellow-100 text-sm whitespace-pre-wrap font-medium leading-relaxed">${window.escapeHtml(remarks)}</p>
      </div>
      `;
  }
@@ -654,7 +723,7 @@ function showPersonInfo(personObj) {
                  <i class="fa-solid fa-star text-blue-600 dark:text-blue-500 text-sm"></i>
                  <span class="font-black text-blue-800 dark:text-blue-400 text-[10px] uppercase tracking-wider">Pairing Considerations</span>
              </div>
-             <p class="text-blue-900 dark:text-blue-100 text-sm whitespace-pre-wrap font-medium leading-relaxed">${String(ex.t_one_on_one).trim()}</p>
+             <p class="text-blue-900 dark:text-blue-100 text-sm whitespace-pre-wrap font-medium leading-relaxed">${window.escapeHtml(String(ex.t_one_on_one).trim())}</p>
          </div>
          `;
      }
@@ -950,16 +1019,27 @@ function submitIntegratedQuickEdit() {
  });
 }
 
+window.copyCgContact = function(text) {
+ if (!text) return;
+ navigator.clipboard.writeText(text).then(() => {
+     if (typeof window.showToast === 'function') window.showToast('CG Contact copied!', 'success');
+ }).catch(() => {
+     if (typeof window.showToast === 'function') window.showToast('Unable to copy contact.', 'error');
+ });
+};
+
 window.initInfoPairing = function(initialStr, sheetUrl) {
  window.infoPairingVols = initialStr ? initialStr.split(/[,|\n]+/).map(s=>s.trim()).filter(s=>s) : [];
  window.updateInfoPairingUI();
  
- // Pulls robust architectural data limiting options to active volunteers
- apiCall('fetchManualPairingData', { sheetUrl: sheetUrl }).then(res => {
-     if(res.success && res.data && res.data.volunteers) {
-         window.infoAllAvailableVols = res.data.volunteers.map(v => v.name);
-     }
- });
+ // Only fetch full volunteer list when authenticated as Admin (pairing edit is Admin-only)
+ if (isAdminAuthenticated && sheetUrl) {
+     apiCall('fetchManualPairingData', { sheetUrl: sheetUrl }).then(res => {
+         if(res && res.success && res.data && res.data.volunteers) {
+             window.infoAllAvailableVols = res.data.volunteers.map(v => v.name);
+         }
+     });
+ }
 };
 
 window.filterInfoPairing = function() {
@@ -1020,8 +1100,8 @@ window.updateInfoPairingUI = function() {
  if(!tags || !hidden) return;
 
  tags.innerHTML = window.infoPairingVols.map(v => {
-     const jsSafeVol = v.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '&quot;');
-     return `<span class="bg-teal-50 text-teal-700 border border-teal-200 dark:bg-teal-900/50 dark:text-teal-300 dark:border-teal-700/50 px-2 py-0.5 rounded text-xs flex items-center gap-1">${v} <i class="fa-solid fa-xmark cursor-pointer hover:text-red-500 ml-1" onclick="window.removeInfoPairing('${jsSafeVol}')"></i></span>`;
+     const jsSafeVol = window.escapeJsAttr(v);
+     return `<span class="bg-teal-50 text-teal-700 border border-teal-200 dark:bg-teal-900/50 dark:text-teal-300 dark:border-teal-700/50 px-2 py-0.5 rounded text-xs flex items-center gap-1">${window.escapeHtml(v)} <i class="fa-solid fa-xmark cursor-pointer hover:text-red-500 ml-1" onclick="window.removeInfoPairing('${jsSafeVol}')"></i></span>`;
  }).join('');
 
  hidden.value = window.infoPairingVols.join(', ');

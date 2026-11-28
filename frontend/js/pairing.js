@@ -173,14 +173,14 @@ if (card) {
 function generatePairingPillHtml(pillName, traineeName, volName, isTraineeGoneHome = false) {
 const goneHomeBadge = isTraineeGoneHome ? `<i class="fa-solid fa-house-user text-blue-500 ml-1" title="Gone Home"></i>` : '';
 
-const jsSafeTrainee = traineeName.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '&quot;');
-const jsSafeVol = volName.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '&quot;');
+const jsSafeTrainee = window.escapeJsAttr(traineeName);
+const jsSafeVol = window.escapeJsAttr(volName);
 
 const removeBtn = isTraineeGoneHome ? '' : `<div class="remove-x flex items-center justify-center font-bold text-[10px] bg-transparent text-red-500 shadow-none border-none hover:bg-transparent hover:text-red-700 hover:scale-125 top-0 right-1" onclick="unpairTrainee('${jsSafeTrainee}', '${jsSafeVol}')">✕</div>`;
 
 return `<div class="relative flex w-full align-top pointer-events-auto">
 <div class="bg-gray-100 dark:bg-zinc-800 border-gray-300 dark:border-zinc-600 text-gray-900 dark:text-gray-100 text-[10px] md:text-[11px] pl-2 ${isTraineeGoneHome ? 'pr-2' : 'pr-6'} py-1 rounded shadow-sm border font-bold opacity-90 leading-tight break-words whitespace-normal text-left w-full flex items-center">
-<span>${pillName}</span>${goneHomeBadge}
+<span>${window.escapeHtml(pillName)}</span>${goneHomeBadge}
 </div>
 ${removeBtn}
 </div>`;
@@ -205,11 +205,25 @@ isTraineeGoneHome = true;
 pairedPills += generatePairingPillHtml(pairedName, tName, vName, isTraineeGoneHome);
 });
 
-const htmlSafeName = item.name.replace(/"/g, '&quot;');
-const jsSafeName = item.name.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '&quot;');
+const htmlSafeName = window.escapeHtml(item.name);
+const jsSafeName = window.escapeJsAttr(item.name);
 
-const displayName = item.name;
+const displayName = htmlSafeName;
 const isGoneHome = item.isGoneHome === true;
+
+// Tier 3: Workload Balance Badge on Volunteer Cards
+let workloadBadge = '';
+if (isVol) {
+const count = pairedNames.length;
+const wlColor = count === 0
+    ? 'bg-gray-100 text-gray-600 border-gray-300 dark:bg-zinc-800 dark:text-gray-400 dark:border-zinc-700'
+    : count === 1
+        ? 'bg-emerald-100 text-emerald-700 border-emerald-300 dark:bg-emerald-900/40 dark:text-emerald-300 dark:border-emerald-700'
+        : count === 2
+            ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/40 dark:text-amber-300 dark:border-amber-700'
+            : 'bg-red-100 text-red-700 border-red-300 dark:bg-red-900/40 dark:text-red-300 dark:border-red-700';
+workloadBadge = `<span class="inline-flex shrink-0 items-center justify-center min-w-[18px] h-4 px-1 rounded-full text-[9px] font-black border ${wlColor}" title="Paired with ${count} trainee${count === 1 ? '' : 's'}">${count}</span>`;
+}
 
 let sysBadge = '';
 let opacityClass = '';
@@ -230,7 +244,7 @@ let starBadge = '';
 if (!isVol && item.extra && item.extra.t_one_on_one) {
 const oneOnOneRaw = String(item.extra.t_one_on_one).trim().toLowerCase();
 if (oneOnOneRaw !== '' && !['no', 'n', 'false', '0'].includes(oneOnOneRaw)) {
-starBadge = `<i class="fa-solid fa-star text-yellow-500 shrink-0 text-xs ml-1" title="1-1 Pairing Required: ${String(item.extra.t_one_on_one).replace(/"/g, '&quot;')}"></i>`;
+starBadge = `<i class="fa-solid fa-star text-yellow-500 shrink-0 text-xs ml-1" title="1-1 Pairing Required: ${window.escapeHtml(String(item.extra.t_one_on_one))}"></i>`;
 }
 }
 
@@ -241,17 +255,17 @@ remarkContent = String(item.extra.remark).trim();
 }
 
 if (remarkContent) {
-remarksBadge = `<i class="fa-solid fa-note-sticky text-yellow-500 dark:text-yellow-400 shrink-0 text-xs ml-1 cursor-help" title="${remarkContent.replace(/"/g, '&quot;')}"></i>`;
+remarksBadge = `<i class="fa-solid fa-note-sticky text-yellow-500 dark:text-yellow-400 shrink-0 text-xs ml-1 cursor-help" title="${window.escapeHtml(remarkContent)}"></i>`;
 }
 
 let projectInfo = '';
 if (item.project) {
-projectInfo = `<span class="text-[10px] text-gray-500 dark:text-gray-400 font-medium">${item.project}</span>`;
+projectInfo = `<span class="text-[10px] text-gray-500 dark:text-gray-400 font-medium">${window.escapeHtml(item.project)}</span>`;
 if (!isVol && item.group) {
-projectInfo += `<span class="ml-1.5 bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900/40 dark:text-orange-300 dark:border-orange-800 border px-1.5 py-0.5 rounded font-black text-[8px] uppercase shadow-sm whitespace-nowrap">Grp ${item.group}</span>`;
+projectInfo += `<span class="ml-1.5 bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900/40 dark:text-orange-300 dark:border-orange-800 border px-1.5 py-0.5 rounded font-black text-[8px] uppercase shadow-sm whitespace-nowrap">Grp ${window.escapeHtml(item.group)}</span>`;
 }
 } else if (!isVol && item.group) {
-projectInfo = `<span class="bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900/40 dark:text-orange-300 dark:border-orange-800 border px-1.5 py-0.5 rounded font-black text-[8px] uppercase shadow-sm whitespace-nowrap">Grp ${item.group}</span>`;
+projectInfo = `<span class="bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900/40 dark:text-orange-300 dark:border-orange-800 border px-1.5 py-0.5 rounded font-black text-[8px] uppercase shadow-sm whitespace-nowrap">Grp ${window.escapeHtml(item.group)}</span>`;
 }
 
 const addBtnHtml = isGoneHome ? '' : `<button class="shrink-0 text-xs text-gray-500 dark:text-gray-400 hover:text-primary transition-colors bg-gray-50 dark:bg-black hover:bg-gray-100 dark:hover:bg-zinc-800 px-1.5 py-0.5 rounded border border-gray-200 dark:border-zinc-700 shadow-sm pointer-events-auto flex items-center justify-center font-bold" onclick="event.stopPropagation(); openQuickPairModal('${jsSafeName}', '${item.role}')">+${isVol ? 'Trn' : 'Vol'}</button>`;
@@ -261,6 +275,7 @@ return `
 <div class="flex justify-between items-center w-full gap-2">
 <div class="main-name-pill font-extrabold text-[11px] md:text-[12px] text-gray-900 dark:text-white leading-tight break-words whitespace-normal flex items-center gap-1 min-w-0 flex-1">
 <span class="break-words">${displayName}</span>
+${workloadBadge}
 ${starBadge}
 ${remarksBadge}
 ${cgBadge}
@@ -640,6 +655,13 @@ updateGlobalUnpairedCount();
 
 triggerManualPairingPulse(traineeName, volName, false, false);
 triggerManualPairingSync();
+
+if (typeof window.showToast === 'function') {
+window.showToast(`Unpaired ${volName} from ${traineeName}`, 'info', {
+    undoLabel: 'Undo',
+    onUndo: () => handleManualPairingDrop(volName, 'VOLUNTEER', traineeName)
+});
+}
 }
 
 function setManualPairingSyncButtonState(state) {
@@ -718,9 +740,12 @@ triggerManualPairingSync();
 function startManualPairingPolling() {
 if (manualPairingPollInterval) clearInterval(manualPairingPollInterval);
 
+// Safety-net poller: paused automatically whenever WebSocket is connected!
 manualPairingPollInterval = setInterval(async () => {
+if (window.LiveSync && window.LiveSync.isWebSocketConnected) return;
 if (isManualPairingSyncing || (window.dndState && (window.dndState.el || window.dndState.isDragging))) return;
 if (hasLocalOrInFlightPairingUpdates()) return;
+if (document.hidden) return;
 
 const fetchStartTime = Date.now();
 

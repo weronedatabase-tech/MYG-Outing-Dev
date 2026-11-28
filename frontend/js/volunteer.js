@@ -141,7 +141,7 @@ function loadVolunteerEvents() {
   });
 }
 
-function autoScrollAndFocus(input) { toggleSearchList(true); setTimeout(() => { input.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 300); }
+function autoScrollAndFocus(input) { toggleSearchList(true); }
 
 function setVolType(type, btn) { 
 selectedVolType = type; 
@@ -401,8 +401,8 @@ const hiddenInput = document.getElementById('volPairedHidden');
 if(!tagsContainer || !hiddenInput) return;
 
 tagsContainer.innerHTML = currentVolPairedValue.map(v => {
- const jsSafeVol = v.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '&quot;');
- return `<span class="bg-teal-50 text-teal-700 border border-teal-200 dark:bg-teal-900/50 dark:text-teal-300 dark:border-teal-700/50 px-2 py-0.5 rounded text-xs flex items-center gap-1">${v} <i class="fa-solid fa-xmark cursor-pointer hover:text-red-500 ml-1" onclick="removeVolPaired('${jsSafeVol}')"></i></span>`;
+ const jsSafeVol = window.escapeJsAttr(v);
+ return `<span class="bg-teal-50 text-teal-700 border border-teal-200 dark:bg-teal-900/50 dark:text-teal-300 dark:border-teal-700/50 px-2 py-0.5 rounded text-xs flex items-center gap-1">${window.escapeHtml(v)} <i class="fa-solid fa-xmark cursor-pointer hover:text-red-500 ml-1" onclick="removeVolPaired('${jsSafeVol}')"></i></span>`;
 }).join('');
 
 if (currentVolPairedValue.length > 0) {
@@ -473,7 +473,7 @@ if(res.success) {
     const isNew = res.isNew || isManualNew; 
     allProjects = res.projectOpts || []; 
     
-    const htmlSafeName = name ? name.replace(/"/g, '&quot;') : '';
+    const htmlSafeName = window.escapeHtml(name || '');
     title.innerHTML = isNew ? `Add New: <span class="text-green-500">Volunteer</span>` : `Update: <span class="text-blue-500">${htmlSafeName}</span>`; 
     if(isNew) submitBtn.innerText = "Add New Volunteer & Update Attendance"; 
     else submitBtn.innerText = "Update Attendance"; 
@@ -490,34 +490,37 @@ if(res.success) {
     fieldsToShow.forEach(header => { 
         let rawVal = isNew ? "" : (getValueFuzzy(data, header)); 
         let val = rawVal != null ? String(rawVal) : "";
+        let safeHeader = window.escapeHtml(header);
+        let safeVal = window.escapeHtml(val);
         let cleanH = header.toLowerCase().replace(/[^a-z0-9]/g, ""); 
         let isNameField = cleanH.includes("name"); 
         if(isNew && cleanH.includes("project")) return; 
         let isReadOnly = isNameField && !isNew; 
-        if(isNew && isNameField) val = ""; 
-        if(!isNew && isNameField) val = name || ""; 
+        if(isNew && isNameField) { val = ""; safeVal = ""; }
+        if(!isNew && isNameField) { val = name || ""; safeVal = window.escapeHtml(val); }
         let inputHtml = ""; 
         let wrapperClass = "mb-1"; 
         if (!isNameField && !cleanH.includes("attending")) { wrapperClass += " attendance-dependent"; } 
         
         if (cleanH.includes("attending")) { 
-            inputHtml = ` <select name="${header}" onchange="toggleDependentFields(this)" class="w-full bg-gray-50 dark:bg-black border border-gray-300 dark:border-zinc-700 text-gray-900 dark:text-white rounded p-2 text-sm focus:border-green-500 shadow-sm"> <option value="" ${val===""?"selected":""}>Select...</option> <option value="Y" ${val.toLowerCase()==="y"?"selected":""}>Y (Yes)</option> <option value="N" ${val.toLowerCase()==="n"?"selected":""}>N (No)</option> </select>`; 
+            inputHtml = ` <select name="${safeHeader}" onchange="toggleDependentFields(this)" class="w-full bg-gray-50 dark:bg-black border border-gray-300 dark:border-zinc-700 text-gray-900 dark:text-white rounded p-2 text-sm focus:border-green-500 shadow-sm"> <option value="" ${val===""?"selected":""}>Select...</option> <option value="Y" ${val.toLowerCase()==="y"?"selected":""}>Y (Yes)</option> <option value="N" ${val.toLowerCase()==="n"?"selected":""}>N (No)</option> </select>`; 
         } else if (cleanH.includes("meetinglocation") || cleanH.includes("dismissallocation")) { 
             const isDismissal = cleanH.includes("dismissal"); 
             const optionsList = isDismissal ? dismissalOpts : meetingOpts; 
             const placeholder = isDismissal ? "Select Dismissal..." : "Select Meeting..."; 
             let optionsHtml = optionsList.map(opt => { 
                 const isSelected = val.toString().trim().toLowerCase() === opt.toString().trim().toLowerCase(); 
-                return `<option value="${opt.replace(/"/g, '&quot;')}" ${isSelected ? "selected" : ""}>${opt}</option>`; 
+                const safeOpt = window.escapeHtml(opt);
+                return `<option value="${safeOpt}" ${isSelected ? "selected" : ""}>${safeOpt}</option>`; 
             }).join(""); 
             const valTrimmed = val.toString().trim(); 
             if (valTrimmed !== "") { 
                 const listHasValue = optionsList.some(opt => opt.toString().trim().toLowerCase() === valTrimmed.toLowerCase()); 
                 if (!listHasValue) { 
-                    optionsHtml += `<option value="${val.replace(/"/g, '&quot;')}" selected>${val} (Current)</option>`; 
+                    optionsHtml += `<option value="${safeVal}" selected>${safeVal} (Current)</option>`; 
                 } 
             } 
-            inputHtml = ` <select name="${header}" class="w-full bg-gray-50 dark:bg-black border border-gray-300 dark:border-zinc-700 text-gray-900 dark:text-white rounded p-2 text-sm focus:border-green-500 shadow-sm"> <option value="">${placeholder}</option> ${optionsHtml} </select>`; 
+            inputHtml = ` <select name="${safeHeader}" class="w-full bg-gray-50 dark:bg-black border border-gray-300 dark:border-zinc-700 text-gray-900 dark:text-white rounded p-2 text-sm focus:border-green-500 shadow-sm"> <option value="">${placeholder}</option> ${optionsHtml} </select>`; 
         } else if (cleanH.includes("vol") && cleanH.includes("paired")) {
             currentActiveVols = res.activeVolunteers || [];
             currentVolPairedValue = val.toString().split(/[,|\n]+/).map(s=>s.trim()).filter(s=>s);
@@ -526,11 +529,11 @@ if(res.success) {
             <div class="w-full bg-gray-50 dark:bg-black border ${isReadOnly ? 'border-gray-200 dark:border-zinc-800 text-gray-500' : 'border-gray-300 dark:border-zinc-700 text-gray-900 dark:text-white focus-within:border-green-500'} rounded p-2 text-sm shadow-sm">
                 <div id="volPairedTags" class="flex flex-wrap gap-1 ${currentVolPairedValue.length > 0 ? 'mb-1' : ''}">
                     ${currentVolPairedValue.map(v => {
-                        const jsSafeVol = v.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '&quot;');
-                        return `<span class="bg-teal-50 text-teal-700 border border-teal-200 dark:bg-teal-900/50 dark:text-teal-300 dark:border-teal-700/50 px-2 py-0.5 rounded text-xs flex items-center gap-1">${v} <i class="fa-solid fa-xmark cursor-pointer hover:text-red-500 ml-1" onclick="removeVolPaired('${jsSafeVol}')"></i></span>`;
+                        const jsSafeVol = window.escapeJsAttr(v);
+                        return `<span class="bg-teal-50 text-teal-700 border border-teal-200 dark:bg-teal-900/50 dark:text-teal-300 dark:border-teal-700/50 px-2 py-0.5 rounded text-xs flex items-center gap-1">${window.escapeHtml(v)} <i class="fa-solid fa-xmark cursor-pointer hover:text-red-500 ml-1" onclick="removeVolPaired('${jsSafeVol}')"></i></span>`;
                     }).join('')}
                 </div>
-                <input type="hidden" name="${header}" id="volPairedHidden" value="${currentVolPairedValue.join(', ').replace(/"/g, '&quot;')}">
+                <input type="hidden" name="${safeHeader}" id="volPairedHidden" value="${window.escapeHtml(currentVolPairedValue.join(', '))}">
                 <div class="relative">
                     <input type="text" id="volPairedInput" ${isReadOnly ? 'readonly' : ''} class="w-full bg-transparent outline-none placeholder-gray-400 dark:placeholder-gray-500 text-sm" placeholder="Search volunteer..." autocomplete="off" oninput="filterActiveVols()" onfocus="filterActiveVols()">
                     <ul id="activeVolsList" class="absolute z-50 w-full bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-700 rounded-lg mt-1 shadow-xl hidden max-h-40 overflow-y-auto pb-6"></ul>
@@ -538,20 +541,20 @@ if(res.success) {
             </div>
             `;
         } else if (cleanH.includes("remark")) { 
-            inputHtml = `<textarea name="${header}" rows="8" ${isReadOnly ? 'readonly' : ''} class="w-full bg-gray-50 dark:bg-black border ${isReadOnly ? 'border-gray-200 dark:border-zinc-800 text-gray-500' : 'border-gray-300 dark:border-zinc-700 text-gray-900 dark:text-white focus:border-green-500'} rounded p-2 text-sm resize-y [color-scheme:light] dark:[color-scheme:dark] shadow-sm">${val}</textarea>`; 
+            inputHtml = `<textarea name="${safeHeader}" rows="8" ${isReadOnly ? 'readonly' : ''} class="w-full bg-gray-50 dark:bg-black border ${isReadOnly ? 'border-gray-200 dark:border-zinc-800 text-gray-500' : 'border-gray-300 dark:border-zinc-700 text-gray-900 dark:text-white focus:border-green-500'} rounded p-2 text-sm resize-y [color-scheme:light] dark:[color-scheme:dark] shadow-sm">${safeVal}</textarea>`; 
         } else { 
             let type = "text"; 
             if(cleanH.includes("date")) type = "date"; 
             if(cleanH.includes("time")) type = "time"; 
-            inputHtml = `<input name="${header}" type="${type}" value="${val.replace(/"/g, '&quot;')}" ${isReadOnly ? 'readonly' : ''} class="w-full bg-gray-50 dark:bg-black border ${isReadOnly ? 'border-gray-200 dark:border-zinc-800 text-gray-500' : 'border-gray-300 dark:border-zinc-700 text-gray-900 dark:text-white focus:border-green-500'} rounded p-2 text-sm [color-scheme:light] dark:[color-scheme:dark] shadow-sm">`; 
+            inputHtml = `<input name="${safeHeader}" type="${type}" value="${safeVal}" ${isReadOnly ? 'readonly' : ''} class="w-full bg-gray-50 dark:bg-black border ${isReadOnly ? 'border-gray-200 dark:border-zinc-800 text-gray-500' : 'border-gray-300 dark:border-zinc-700 text-gray-900 dark:text-white focus:border-green-500'} rounded p-2 text-sm [color-scheme:light] dark:[color-scheme:dark] shadow-sm">`; 
         } 
-        fieldsDiv.innerHTML += `<div class="${wrapperClass}"><label class="block text-xs font-bold text-gray-500 dark:text-gray-400 mb-1">${header}</label>${inputHtml}</div>`; 
+        fieldsDiv.innerHTML += `<div class="${wrapperClass}"><label class="block text-xs font-bold text-gray-500 dark:text-gray-400 mb-1">${safeHeader}</label>${inputHtml}</div>`; 
     }); 
     
     const attSelect = document.querySelector('select[name*="Attending"], select[name*="attending"]'); 
     if(attSelect) toggleDependentFields(attSelect); 
 } else { 
-    fieldsDiv.innerHTML = '<div class="text-red-500 dark:text-red-400 font-bold">Error: ' + res.message + '</div>'; 
+    fieldsDiv.innerHTML = '<div class="text-red-500 dark:text-red-400 font-bold">Error: ' + window.escapeHtml(res.message) + '</div>'; 
 } 
 }); 
 }
@@ -578,11 +581,14 @@ for (let k in dataObj) {
 } 
 }
 
-// Compute Delta payload to prevent redundant writes
+// Compute Delta payload accurately using fuzzy key matching against normalized originalVolData
 let deltaObj = {};
 let isChanged = false;
+const isNewSubmission = document.getElementById("formTitle").innerText.includes("Add New");
 for (let key in dataObj) {
-if (dataObj[key] !== originalVolData[key]) {
+const prevVal = isNewSubmission ? "" : String(getValueFuzzy(originalVolData, key) ?? "").trim();
+const currVal = String(dataObj[key] ?? "").trim();
+if (currVal !== prevVal) {
     deltaObj[key] = dataObj[key];
     isChanged = true;
 }

@@ -76,9 +76,17 @@ renderGroupingList();
 // GROUP DELETION LOGIC
 // ==========================================
 
-window.deleteGroup = function(g, event) {
+window.deleteGroup = async function(g, event) {
 if (event) event.stopPropagation();
-if (!confirm(`Are you sure you want to delete Group ${g}? All trainees will be unassigned and ICs removed.`)) return false;
+const ok = typeof window.showCustomConfirm === 'function'
+    ? await window.showCustomConfirm({
+        title: `Delete Group ${g}?`,
+        message: 'All trainees in this group will be unassigned and group ICs removed.',
+        confirmText: 'Delete Group',
+        destructive: true
+    })
+    : confirm(`Are you sure you want to delete Group ${g}? All trainees will be unassigned and ICs removed.`);
+if (!ok) return false;
 
 let changed = false;
 let volsInGroup = new Set();
@@ -184,13 +192,13 @@ colTrainees.sort((a,b) => a.name.localeCompare(b.name));
 
 let cardsHtml = '';
 colTrainees.forEach(t => {
-const jsSafeName = t.name.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '&quot;');
-const htmlSafeName = t.name.replace(/"/g, '&quot;');
-const cardId = `grouping-card-${t.name.replace(/[^a-zA-Z0-9]/g, '')}`;
+const jsSafeName = window.escapeJsAttr(t.name);
+const htmlSafeName = window.escapeHtml(t.name);
+const cardId = window.safeDomId('grouping-card', t.name);
 
 let volBadge = '';
 if (t.volPaired) {
-volBadge = `<div class="mt-2 text-[10px] text-teal-600 dark:text-teal-400 font-bold leading-tight bg-teal-50 dark:bg-teal-900/30 px-1.5 py-0.5 rounded border border-teal-200 dark:border-teal-800/50 inline-block"><i class="fa-solid fa-handshake-angle mr-1"></i>${t.volPaired}</div>`;
+volBadge = `<div class="mt-2 text-[10px] text-teal-600 dark:text-teal-400 font-bold leading-tight bg-teal-50 dark:bg-teal-900/30 px-1.5 py-0.5 rounded border border-teal-200 dark:border-teal-800/50 inline-block"><i class="fa-solid fa-handshake-angle mr-1"></i>${window.escapeHtml(t.volPaired)}</div>`;
 } else {
 volBadge = `<div class="mt-2 text-[9px] uppercase tracking-wider text-red-500 font-black bg-red-50 dark:bg-red-900/20 px-1.5 py-0.5 rounded inline-block"><i class="fa-solid fa-circle-exclamation mr-1"></i>Unpaired</div>`;
 }
@@ -199,11 +207,11 @@ let extras = '';
 if (t.extra?.t_one_on_one) {
 const oneOnOneRaw = String(t.extra.t_one_on_one).trim().toLowerCase();
 if (oneOnOneRaw !== '' && !['no', 'n', 'false', '0'].includes(oneOnOneRaw)) {
-   extras += `<i class="fa-solid fa-star text-yellow-500 text-[10px] ml-1" title="1-1 Required: ${String(t.extra.t_one_on_one).replace(/"/g, '&quot;')}"></i>`;
+   extras += `<i class="fa-solid fa-star text-yellow-500 text-[10px] ml-1" title="1-1 Required: ${window.escapeHtml(String(t.extra.t_one_on_one))}"></i>`;
 }
 }
 if (t.extra?.remark) {
-extras += `<i class="fa-solid fa-note-sticky text-yellow-500 text-[10px] ml-1 cursor-help" title="${t.extra.remark.replace(/"/g, '&quot;')}"></i>`;
+extras += `<i class="fa-solid fa-note-sticky text-yellow-500 text-[10px] ml-1 cursor-help" title="${window.escapeHtml(t.extra.remark)}"></i>`;
 }
 
 let cgBadge = '';
@@ -215,7 +223,7 @@ cardsHtml += `
 <div id="${cardId}" class="bg-white dark:bg-zinc-800 p-3 rounded-lg border border-gray-200 dark:border-zinc-700 shadow-sm cursor-pointer hover:border-orange-500 transition relative grouping-card group select-none active:scale-95" data-name="${htmlSafeName}" onclick="openQuickGroupModal('${jsSafeName}')">
 <div class="flex justify-between items-start gap-1 w-full">
    <div class="text-sm font-black text-gray-900 dark:text-white leading-tight break-words flex-1 flex items-center flex-wrap gap-1">
-       <span>${t.name}</span>
+       <span>${htmlSafeName}</span>
        <div class="flex items-center">
            ${extras}
            ${cgBadge}
@@ -271,17 +279,19 @@ let currentGroupingTrainee = null;
 function openQuickGroupModal(traineeName) {
 currentGroupingTrainee = traineeName;
 const title = document.getElementById('quickGroupModalTitle');
-if(title) title.innerHTML = `Group for <span class="text-orange-500">${traineeName}</span>`;
+if(title) title.innerHTML = `Group for <span class="text-orange-500">${window.escapeHtml(traineeName)}</span>`;
 
 const grid = document.getElementById('quickGroupGrid');
 if(grid) {
 grid.innerHTML = '';
 let allG = new Set([...activeGroups]);
 Array.from(allG).sort((a,b) => a.localeCompare(b, undefined, {numeric: true})).forEach(g => {
+const safeG = window.escapeHtml(g);
+const jsSafeG = window.escapeJsAttr(g);
 grid.innerHTML += `
 <div class="relative group/btn">
-  <button onclick="handleGroupSelection('${g}')" class="w-full bg-gray-100 dark:bg-zinc-800 text-gray-800 dark:text-gray-200 border border-gray-300 dark:border-zinc-700 py-2 md:py-3 rounded-lg text-sm font-bold hover:bg-orange-100 hover:text-orange-700 dark:hover:bg-orange-900/30 dark:hover:text-orange-400 transition-colors shadow-sm focus:outline-none">Grp ${g}</button>
-  <button onclick="if(window.deleteGroup('${g}', event)) closeQuickGroupModal()" class="absolute -top-1.5 -right-1.5 bg-gray-200 dark:bg-zinc-700 text-gray-500 dark:text-gray-400 hover:bg-red-500 hover:text-white dark:hover:bg-red-600 rounded-full w-5 h-5 flex items-center justify-center text-[10px] shadow-sm border border-gray-300 dark:border-zinc-600 transition-colors z-10"><i class="fa-solid fa-xmark"></i></button>
+  <button onclick="handleGroupSelection('${jsSafeG}')" class="w-full bg-gray-100 dark:bg-zinc-800 text-gray-800 dark:text-gray-200 border border-gray-300 dark:border-zinc-700 py-2 md:py-3 rounded-lg text-sm font-bold hover:bg-orange-100 hover:text-orange-700 dark:hover:bg-orange-900/30 dark:hover:text-orange-400 transition-colors shadow-sm focus:outline-none">Grp ${safeG}</button>
+  <button onclick="Promise.resolve(window.deleteGroup('${jsSafeG}', event)).then(ok => { if (ok) closeQuickGroupModal(); })" class="absolute -top-1.5 -right-1.5 bg-gray-200 dark:bg-zinc-700 text-gray-500 dark:text-gray-400 hover:bg-red-500 hover:text-white dark:hover:bg-red-600 rounded-full w-5 h-5 flex items-center justify-center text-[10px] shadow-sm border border-gray-300 dark:border-zinc-600 transition-colors z-10"><i class="fa-solid fa-xmark"></i></button>
 </div>`;
 });
 }
@@ -383,7 +393,7 @@ triggerGroupingSync();
 // Auto-scroll logic for UIUX
 setTimeout(() => {
 requestAnimationFrame(() => {
-const cardId = `grouping-card-${traineeName.replace(/[^a-zA-Z0-9]/g, '')}`;
+const cardId = window.safeDomId('grouping-card', traineeName);
 const card = document.getElementById(cardId);
 const container = document.getElementById('groupingList');
 if (card && container) {
@@ -402,9 +412,11 @@ if (card && container) {
 closeQuickGroupModal();
 }
 
-function handleNewGroupSelection() {
+async function handleNewGroupSelection() {
 if(!currentGroupingTrainee) return;
-const g = prompt("Enter new Group Name or Number:");
+const g = typeof window.showCustomPrompt === 'function'
+    ? await window.showCustomPrompt({ title: 'New Group', placeholder: 'e.g. 6 or Group A', confirmText: 'Create & Assign' })
+    : prompt("Enter new Group Name or Number:");
 if (g && g.trim()) {
 const cleanName = g.trim();
 if (!activeGroups.includes(cleanName)) {
@@ -491,10 +503,11 @@ triggerGroupingSync();
 function startGroupingPolling() {
 if (groupingPollInterval) clearInterval(groupingPollInterval);
 
+// Safety-net poller: paused automatically whenever WebSocket is connected!
 groupingPollInterval = setInterval(async () => {
-if (isGroupingSyncing) return;
-
-if (document.activeElement && document.activeElement.id === 'groupingSearchInput') return;
+if (window.LiveSync && window.LiveSync.isWebSocketConnected) return;
+if (isGroupingSyncing || document.hidden) return;
+if (window.isUserActivelyTyping && window.isUserActivelyTyping()) return;
 
 if (hasLocalOrInFlightGroupingUpdates()) return;
 
@@ -1254,7 +1267,7 @@ if (changed) {
 if (document.getElementById('groupingList')) {
 renderGroupingList();
 pulsedTrainees.forEach(tName => {
-const cardId = `grouping-card-${tName.replace(/[^a-zA-Z0-9]/g, '')}`;
+const cardId = window.safeDomId('grouping-card', tName);
 const card = document.getElementById(cardId);
 if (card) {
 card.classList.add('pulse-green');

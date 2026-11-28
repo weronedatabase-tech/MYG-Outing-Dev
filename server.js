@@ -1,31 +1,103 @@
-require("./patch_logger.js");
+/**
+ * MINDS MYG Outings Organiser — Persistent Node.js Real-Time WebSocket & GAS Cache Server
+ * Architecture: realtime-ws-gas-sync
+ * - Zero-config Google AI Studio / Cloud Run / localhost deployment (process.env.PORT, 0.0.0.0)
+ * - Authoritative role-scoped in-memory StateCache (60s TTL, zero-clone) + read collapsing
+ * - 0ms optimistic HTTP writes + FIFO AsyncQueue(1) background GAS write drain + SIGTERM drain
+ * - Authenticated, role-filtered WebSocket broadcasts + global live presence counter
+ * - Strict static file allowlist (404 on server.js, package.json, backend/Code.js, etc.)
+ */
+
 const express = require('express');
 const http = require('http');
 const path = require('path');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
-const config = require('./backend/config.js');
 const NodeCache = require('node-cache');
-const fetch = require('node-fetch');
+const config = require('./backend/config.js');
+
+const _fetch = typeof global.fetch === 'function' ? global.fetch.bind(global) : require('node-fetch');
 
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
-const port = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
-const _fetch = typeof fetch !== 'undefined' ? fetch : require('node-fetch');
+// =========================================================
+// SECURITY ALLOWLIST & CORS
+// Keep ALLOWED_ROOT_FILES in exact sync with .github/workflows/deploy-pages.yml
+// =========================================================
+const ALLOWED_ROOT_FILES = new Set([
+    'index.html',
+    'volunteer.html',
+    'tracker.html',
+    'admin.html',
+    'pairing.html',
+    'grouping.html',
+    'settings.html',
+    'manifest.json',
+    'sw.js'
+]);
 
-// Authoritative in-memory state cache (60s standard TTL, actively patched on mutations)
-const cache = new NodeCache({ stdTTL: 60, checkperiod: 15, useClones: false });
+const ADMIN_ONLY_ACTIONS = new Set([
+    'createOuting',
+    'updateOuting',
+    'saveAppSettings',
+    'changeAdminPassword',
+    'runAutoPairing',
+    'runAutoGrouping',
+    'fetchManualPairingData',
+    'syncManualPairingUpdates',
+    'syncManualGroupingUpdates',
+    'getOutingDetails',
+    'uploadExportTable',
+    'getTemplateHeaders'
+]);
 
-// In-flight request tracker to collapse duplicate concurrent reads
-const inFlightRequests = new Map();
+const READ_ACTIONS = new Set([
+    'getAppSettings',
+    'getTemplateHeaders',
+    'getRecentOutingSheets',
+    'getNamesList',
+    'getPersonData',
+    'fetchManualPairingData',
+    'fetchCommAttendance',
+    'getOutingDetails',
+    'getSyncState'
+]);
 
-// Track pending mutations per sheetUrl that have been applied in-memory on the server
-// but are still queued or in-flight to Google Apps Script (GAS)
+// CORS for cross-origin GitHub Pages -> Cloud Run / AI Studio server
+app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    }
+    if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+    }
+    next();
+});
+
+// =========================================================
+// AUTHORITATIVE IN-MEMORY STATE CACHE & QUEUES
+// =========================================================
+const stateCache = new NodeCache({ stdTTL: 60, checkperiod: 15, useClones: false });
+const authCache = new NodeCache({ stdTTL: 120, checkperiod: 30, useClones: false });
+const inFlightReads = new Map();
+
 // Map<sheetUrl, Array<{ id, type, payload, timestamp }>>
 const pendingServerMutations = new Map();
 const lastLiveWsMutationAt = new Map();
 let mutationCounter = 1;
+let serverSyncSeq = 0;
+
+function bumpSyncSeq() {
+    serverSyncSeq += 1;
+    return serverSyncSeq;
+}
 
 function touchLiveWsMutation(sheetUrl) {
     if (sheetUrl) lastLiveWsMutationAt.set(sheetUrl, Date.now());
@@ -56,12 +128,12 @@ function removePendingServerMutation(sheetUrl, id) {
     }
 }
 
-// Concurrency queue for write requests to avoid hitting GAS limits and preserve strict FIFO write order
 class AsyncQueue {
     constructor(concurrency = 1) {
         this.concurrency = concurrency;
         this.running = 0;
         this.queue = [];
+        this._drainWaiters = [];
     }
 
     add(task) {
@@ -78,7 +150,13 @@ class AsyncQueue {
     }
 
     async process() {
-        if (this.running >= this.concurrency || this.queue.length === 0) return;
+        if (this.running >= this.concurrency || this.queue.length === 0) {
+            if (this.running === 0 && this.queue.length === 0 && this._drainWaiters.length > 0) {
+                const waiters = this._drainWaiters.splice(0);
+                waiters.forEach(fn => fn());
+            }
+            return;
+        }
         this.running++;
         const task = this.queue.shift();
         try {
@@ -92,33 +170,118 @@ class AsyncQueue {
     get isBusy() {
         return this.running > 0 || this.queue.length > 0;
     }
+
+    get depth() {
+        return this.running + this.queue.length;
+    }
+
+    drain() {
+        if (!this.isBusy) return Promise.resolve();
+        return new Promise(resolve => this._drainWaiters.push(resolve));
+    }
 }
 
 const writeQueue = new AsyncQueue(1);
 
-const READ_ACTIONS = [
-    'getAppSettings',
-    'getTemplateHeaders',
-    'getRecentOutingSheets',
-    'getNamesList',
-    'getPersonData',
-    'fetchManualPairingData',
-    'fetchCommAttendance',
-    'getOutingDetails'
-];
+function getReadCacheKey(scope, action, data) {
+    const cleanScope = scope === 'admin' ? 'admin' : 'public';
+    return `${cleanScope}::${action}::${JSON.stringify(data || {})}`;
+}
 
-function getReadCacheKey(action, data) {
-    return action + '_' + JSON.stringify(data || {});
+function getScopedCachedBoth(action, data) {
+    return [
+        stateCache.get(getReadCacheKey('admin', action, data)),
+        stateCache.get(getReadCacheKey('public', action, data))
+    ].filter(Boolean);
+}
+
+function delScopedCachedBoth(action, data) {
+    stateCache.del(getReadCacheKey('admin', action, data));
+    stateCache.del(getReadCacheKey('public', action, data));
+}
+
+function setScopedCachedBoth(action, data, value) {
+    stateCache.set(getReadCacheKey('admin', action, data), value);
+    stateCache.set(getReadCacheKey('public', action, data), value);
+}
+
+function hashAdminKey(adminKey) {
+    return crypto.createHash('sha256').update(String(adminKey || '')).digest('hex');
+}
+
+// =========================================================
+// GAS FETCH & AUTH HELPERS
+// =========================================================
+async function fetchFromGAS(action, data, options = {}) {
+    const { maxAttempts = 3, adminKey = '', clientId = null } = options;
+    const bodyObj = { action, data };
+    if (adminKey) bodyObj.adminKey = adminKey;
+    if (clientId) bodyObj.clientId = clientId;
+    const payload = JSON.stringify(bodyObj);
+    let lastError = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            const gasResponse = await _fetch(config.GAS_BACKEND_URL, {
+                method: 'POST',
+                body: payload,
+                headers: {
+                    'Content-Type': 'text/plain;charset=utf-8',
+                    'User-Agent': 'Mozilla/5.0 (compatible; MYG-Realtime-Server/2.0)'
+                },
+                redirect: 'follow'
+            });
+
+            const text = await gasResponse.text();
+            try {
+                return JSON.parse(text);
+            } catch (e) {
+                const errorMsg = 'Invalid JSON from GAS: ' + text.substring(0, 120);
+                console.warn(`[WARN] ${action} attempt ${attempt} failed: ${errorMsg}`);
+                lastError = new Error(errorMsg);
+                if (attempt < maxAttempts) await new Promise(res => setTimeout(res, attempt * 800));
+            }
+        } catch (err) {
+            console.warn(`[WARN] ${action} attempt ${attempt} network error: ${err.message}`);
+            lastError = err;
+            if (attempt < maxAttempts) await new Promise(res => setTimeout(res, attempt * 800));
+        }
+    }
+    throw lastError;
+}
+
+async function verifyAdminKey(adminKey) {
+    if (!adminKey || typeof adminKey !== 'string') return false;
+    const keyHash = hashAdminKey(adminKey);
+    const cached = authCache.get(keyHash);
+    if (cached !== undefined) return Boolean(cached);
+
+    try {
+        // Prefer lightweight 0-Sheet-read getSyncState endpoint (falls back to verifyAdminPassword if GAS not yet updated)
+        const syncRes = await fetchFromGAS('getSyncState', { sinceSeq: 0 }, { maxAttempts: 2, adminKey });
+        if (syncRes && syncRes.success && syncRes.authInfo && typeof syncRes.authInfo.isAdmin === 'boolean') {
+            const isValid = syncRes.authInfo.isAdmin;
+            authCache.set(keyHash, isValid, isValid ? 120 : 15);
+            return isValid;
+        }
+    } catch (e) {}
+
+    try {
+        const res = await fetchFromGAS('verifyAdminPassword', adminKey, { maxAttempts: 2 });
+        const isValid = res === true || (res && res.success === true && res.valid === true);
+        authCache.set(keyHash, isValid, isValid ? 120 : 15);
+        return isValid;
+    } catch (e) {
+        return false;
+    }
 }
 
 // =========================================================
 // IN-MEMORY AUTHORITATIVE STATE PATCHING
-// Ensures 0ms read consistency & instant multiplayer updates
 // =========================================================
-
 function normalizeHeader(str) {
-    if (!str) return "";
-    return str.toString().toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!str) return '';
+    return str.toString().toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
 function patchCommAttendanceState(commData, multipleUpdates) {
@@ -144,8 +307,9 @@ function patchCommAttendanceState(commData, multipleUpdates) {
         updates.forEach(u => {
             if (!u || !u.name) return;
             if (isBus) {
-                if (commData.busAttendance[bName][u.name] !== u.status) {
-                    commData.busAttendance[bName][u.name] = u.status;
+                const nextBus = u.status != null ? String(u.status).trim() : '';
+                if (commData.busAttendance[bName][u.name] !== nextBus) {
+                    commData.busAttendance[bName][u.name] = nextBus;
                     changed = true;
                 }
             } else {
@@ -182,17 +346,16 @@ function patchPairingDataFromCommSync(pairData, multipleUpdates) {
 }
 
 function mergePairingOp(currentStr, op, volName) {
-    const vols = currentStr ? String(currentStr).split(/[,|\n]+/).map(v => v.trim()).filter(v => v) : [];
+    const vols = currentStr ? String(currentStr).split(/[,|\n]+/).map(v => v.trim()).filter(Boolean) : [];
     const target = String(volName || '').trim();
     if (!target) return vols.join(', ');
     const normTarget = target.toLowerCase();
-    if (op === 'add') {
-        if (!vols.some(v => v.toLowerCase() === normTarget)) {
-            vols.push(target);
-        }
+    const normOp = String(op || '').toLowerCase();
+    if (normOp === 'add') {
+        if (!vols.some(v => v.toLowerCase() === normTarget)) vols.push(target);
         return vols.join(', ');
     }
-    if (op === 'remove') {
+    if (normOp === 'remove') {
         return vols.filter(v => v.toLowerCase() !== normTarget).join(', ');
     }
     return vols.join(', ');
@@ -200,49 +363,54 @@ function mergePairingOp(currentStr, op, volName) {
 
 function patchStatesOnPairingUpdate(sheetUrl, updates) {
     if (!sheetUrl || !Array.isArray(updates)) return;
-    const pairKey = getReadCacheKey('fetchManualPairingData', { sheetUrl });
-    const commKey = getReadCacheKey('fetchCommAttendance', { sheetUrl });
-
-    const pairData = cache.get(pairKey);
-    const commData = cache.get(commKey);
+    const pairCaches = getScopedCachedBoth('fetchManualPairingData', { sheetUrl });
+    const commCaches = getScopedCachedBoth('fetchCommAttendance', { sheetUrl });
 
     updates.forEach(u => {
         if (!u || !u.traineeName) return;
         const normName = String(u.traineeName).toLowerCase().trim();
-        const t = (pairData && pairData.success && pairData.data && Array.isArray(pairData.data.trainees))
-            ? pairData.data.trainees.find(x => x.name && x.name.toLowerCase().trim() === normName)
+        const samplePair = pairCaches[0];
+        const sampleComm = commCaches[0];
+
+        const tSample = (samplePair && samplePair.success && samplePair.data && Array.isArray(samplePair.data.trainees))
+            ? samplePair.data.trainees.find(x => x.name && x.name.toLowerCase().trim() === normName)
             : null;
-        const p = (commData && commData.success && Array.isArray(commData.participants))
-            ? commData.participants.find(x => x.name && x.name.toLowerCase().trim() === normName)
+        const pSample = (sampleComm && sampleComm.success && Array.isArray(sampleComm.participants))
+            ? sampleComm.participants.find(x => x.name && x.name.toLowerCase().trim() === normName)
             : null;
 
         let newVolPaired;
         if (u.op && u.volName) {
-            const baseVolPaired = t ? t.volPaired : (p ? p.volPaired : (u.volPaired || ""));
+            const baseVolPaired = tSample ? tSample.volPaired : (pSample ? pSample.volPaired : (u.volPaired || ''));
             newVolPaired = mergePairingOp(baseVolPaired, u.op, u.volName);
             u.volPaired = newVolPaired;
         } else {
-            newVolPaired = u.volPaired != null ? String(u.volPaired).trim() : "";
+            newVolPaired = u.volPaired != null ? String(u.volPaired).trim() : '';
         }
 
-        if (t) {
-            t.volPaired = newVolPaired;
-            if (t.extra) t.extra.t_paired_vol = newVolPaired;
-        }
-        if (p) {
-            p.volPaired = newVolPaired;
-            if (p.extra) p.extra.t_paired_vol = newVolPaired;
-        }
+        pairCaches.forEach(pairData => {
+            if (!pairData || !pairData.success || !pairData.data || !Array.isArray(pairData.data.trainees)) return;
+            const t = pairData.data.trainees.find(x => x.name && x.name.toLowerCase().trim() === normName);
+            if (t) {
+                t.volPaired = newVolPaired;
+                if (t.extra) t.extra.t_paired_vol = newVolPaired;
+            }
+        });
+        commCaches.forEach(commData => {
+            if (!commData || !commData.success || !Array.isArray(commData.participants)) return;
+            const p = commData.participants.find(x => x.name && x.name.toLowerCase().trim() === normName);
+            if (p) {
+                p.volPaired = newVolPaired;
+                if (p.extra) p.extra.t_paired_vol = newVolPaired;
+            }
+        });
     });
 }
 
 function patchStatesOnGroupingUpdate(sheetUrl, updates) {
     if (!sheetUrl || !Array.isArray(updates)) return;
-    const pairKey = getReadCacheKey('fetchManualPairingData', { sheetUrl });
-    const commKey = getReadCacheKey('fetchCommAttendance', { sheetUrl });
-
-    const pairData = cache.get(pairKey);
-    const commData = cache.get(commKey);
+    const pairCaches = getScopedCachedBoth('fetchManualPairingData', { sheetUrl });
+    const commCaches = getScopedCachedBoth('fetchCommAttendance', { sheetUrl });
 
     updates.forEach(u => {
         if (!u) return;
@@ -251,30 +419,33 @@ function patchStatesOnGroupingUpdate(sheetUrl, updates) {
         const normName = String(rawName).toLowerCase().trim();
 
         if (u.role === 'TRAINEE' || u.traineeName) {
-            const newGroup = u.group != null ? String(u.group).trim() : "";
-            if (pairData && pairData.success && pairData.data && Array.isArray(pairData.data.trainees)) {
+            const newGroup = u.group != null ? String(u.group).trim() : '';
+            pairCaches.forEach(pairData => {
+                if (!pairData || !pairData.success || !pairData.data || !Array.isArray(pairData.data.trainees)) return;
                 const t = pairData.data.trainees.find(x => x.name && x.name.toLowerCase().trim() === normName);
                 if (t) {
                     t.group = newGroup;
                     if (t.extra) t.extra.t_group = newGroup;
                 }
-            }
-            if (commData && commData.success && Array.isArray(commData.participants)) {
+            });
+            commCaches.forEach(commData => {
+                if (!commData || !commData.success || !Array.isArray(commData.participants)) return;
                 const p = commData.participants.find(x => x.name && x.name.toLowerCase().trim() === normName);
                 if (p) {
                     p.group = newGroup;
                     if (p.extra) p.extra.t_group = newGroup;
                 }
-            }
+            });
         } else if (u.role === 'VOLUNTEER') {
-            if (pairData && pairData.success && pairData.data && Array.isArray(pairData.data.volunteers)) {
+            pairCaches.forEach(pairData => {
+                if (!pairData || !pairData.success || !pairData.data || !Array.isArray(pairData.data.volunteers)) return;
                 const v = pairData.data.volunteers.find(x => x.name && x.name.toLowerCase().trim() === normName);
                 if (v) {
                     if (u.groupIC !== undefined) v.groupIC = Boolean(u.groupIC);
                     if (u.meetIC !== undefined) v.meetIC = Boolean(u.meetIC);
                     if (u.dismissIC !== undefined) v.dismissIC = Boolean(u.dismissIC);
                 }
-            }
+            });
         }
     });
 }
@@ -287,28 +458,27 @@ function patchPersonAttendanceInMemory(type, targetName, data, pairData, commDat
     const name = String(rawName).trim();
     const normName = name.toLowerCase();
 
-    let attVal = undefined;
-    let meetLoc = undefined;
-    let dismissLoc = undefined;
-    let groupVal = undefined;
-    let pairedVol = undefined;
-    let caregiversVal = undefined;
-    let remarkVal = undefined;
-    let projectVal = undefined;
+    let attVal;
+    let meetLoc;
+    let dismissLoc;
+    let groupVal;
+    let pairedVol;
+    let caregiversVal;
+    let remarkVal;
+    let projectVal;
 
     for (const [k, v] of Object.entries(data)) {
         const normKey = normalizeHeader(k);
-        if (normKey.includes("attending")) attVal = String(v).toLowerCase().trim();
-        else if (normKey.includes("meetinglocation")) meetLoc = String(v).trim();
-        else if (normKey.includes("dismissallocation")) dismissLoc = String(v).trim();
-        else if (normKey.includes("group")) groupVal = String(v).trim();
-        else if (normKey.includes("volpaired")) pairedVol = String(v).trim();
-        else if (normKey.includes("caregiver")) caregiversVal = parseInt(v) || 0;
-        else if (normKey.includes("remark")) remarkVal = String(v).trim();
-        else if (normKey.includes("project")) projectVal = String(v).trim();
+        if (normKey.includes('attending')) attVal = String(v).toLowerCase().trim();
+        else if (normKey.includes('meetinglocation')) meetLoc = String(v).trim();
+        else if (normKey.includes('dismissallocation')) dismissLoc = String(v).trim();
+        else if (normKey.includes('group')) groupVal = String(v).trim();
+        else if (normKey.includes('volpaired')) pairedVol = String(v).trim();
+        else if (normKey.includes('caregiver')) caregiversVal = parseInt(v, 10) || 0;
+        else if (normKey.includes('remark')) remarkVal = String(v).trim();
+        else if (normKey.includes('project')) projectVal = String(v).trim();
     }
 
-    // 1. Patch fetchManualPairingData
     if (pairData && pairData.success && pairData.data) {
         if (role === 'TRAINEE') {
             let person = pairData.data.trainees.find(p => p.name.toLowerCase().trim() === normName);
@@ -318,9 +488,9 @@ function patchPersonAttendanceInMemory(type, targetName, data, pairData, commDat
                     role: 'TRAINEE',
                     caregivers: caregiversVal || 0,
                     attending: attVal !== undefined ? attVal : 'y',
-                    volPaired: pairedVol || "",
-                    project: projectVal || "",
-                    group: groupVal || "",
+                    volPaired: pairedVol || '',
+                    project: projectVal || '',
+                    group: groupVal || '',
                     isAttendingN: attVal === 'n',
                     isAttendingUnknown: attVal === '',
                     isGoneHome: false,
@@ -332,7 +502,7 @@ function patchPersonAttendanceInMemory(type, targetName, data, pairData, commDat
                 person.attending = attVal;
                 person.isAttendingN = attVal === 'n';
                 person.isAttendingUnknown = attVal === '';
-                if (attVal === 'n') person.volPaired = "";
+                if (attVal === 'n') person.volPaired = '';
             }
             if (groupVal !== undefined) {
                 person.group = groupVal;
@@ -353,7 +523,7 @@ function patchPersonAttendanceInMemory(type, targetName, data, pairData, commDat
                 if (attVal === 'n') {
                     pairData.data.trainees.forEach(t => {
                         if (t.volPaired && t.volPaired.toLowerCase().includes(normName)) {
-                            const vols = t.volPaired.split(/[,|\n]+/).map(v => v.trim()).filter(v => v);
+                            const vols = t.volPaired.split(/[,|\n]+/).map(v => v.trim()).filter(Boolean);
                             t.volPaired = vols.filter(v => v.toLowerCase() !== normName).join(', ');
                         }
                     });
@@ -363,7 +533,7 @@ function patchPersonAttendanceInMemory(type, targetName, data, pairData, commDat
                     person = {
                         name,
                         role: 'VOLUNTEER',
-                        project: projectVal || "",
+                        project: projectVal || '',
                         groupIC: false,
                         meetIC: false,
                         dismissIC: false,
@@ -371,7 +541,7 @@ function patchPersonAttendanceInMemory(type, targetName, data, pairData, commDat
                     };
                     pairData.data.volunteers.push(person);
                 }
-                if (projectVal !== undefined && projectVal !== "") person.project = projectVal;
+                if (projectVal !== undefined && projectVal !== '') person.project = projectVal;
                 if (meetLoc !== undefined && person.extra) person.extra.v_meet = meetLoc;
                 if (dismissLoc !== undefined && person.extra) person.extra.v_dismiss = dismissLoc;
                 if (groupVal !== undefined && person.extra) person.extra.v_group = groupVal;
@@ -380,7 +550,6 @@ function patchPersonAttendanceInMemory(type, targetName, data, pairData, commDat
         }
     }
 
-    // 2. Patch fetchCommAttendance
     if (commData && commData.success && Array.isArray(commData.participants)) {
         if (role === 'TRAINEE') {
             let person = commData.participants.find(p => p.name.toLowerCase().trim() === normName);
@@ -390,11 +559,11 @@ function patchPersonAttendanceInMemory(type, targetName, data, pairData, commDat
                 if (!person && (attVal === 'y' || attVal === undefined)) {
                     person = {
                         name,
-                        group: groupVal || "",
+                        group: groupVal || '',
                         caregivers: caregiversVal || 0,
-                        volPaired: pairedVol || "",
-                        meetingLoc: meetLoc || "",
-                        dismissalLoc: dismissLoc || "",
+                        volPaired: pairedVol || '',
+                        meetingLoc: meetLoc || '',
+                        dismissalLoc: dismissLoc || '',
                         extra: { role: 'TRAINEE' }
                     };
                     commData.participants.push(person);
@@ -426,14 +595,13 @@ function patchPersonAttendanceInMemory(type, targetName, data, pairData, commDat
         } else if (role === 'VOLUNTEER' && attVal === 'n') {
             commData.participants.forEach(t => {
                 if (t.volPaired && t.volPaired.toLowerCase().includes(normName)) {
-                    const vols = t.volPaired.split(/[,|\n]+/).map(v => v.trim()).filter(v => v);
+                    const vols = t.volPaired.split(/[,|\n]+/).map(v => v.trim()).filter(Boolean);
                     t.volPaired = vols.filter(v => v.toLowerCase() !== normName).join(', ');
                 }
             });
         }
     }
 
-    // 3. Patch getNamesList
     if (namesData && namesData.success && Array.isArray(namesData.names)) {
         if (!namesData.names.some(n => n.toLowerCase().trim() === normName)) {
             namesData.names.push(name);
@@ -447,18 +615,18 @@ function patchStatesOnPersonAttendanceUpdate(sheetUrl, type, targetName, data) {
     const rawName = targetName || data['Name'] || data[Object.keys(data)[0]];
     const name = rawName ? String(rawName).trim() : '';
 
-    const pairData = cache.get(getReadCacheKey('fetchManualPairingData', { sheetUrl }));
-    const commData = cache.get(getReadCacheKey('fetchCommAttendance', { sheetUrl }));
-    const namesData = cache.get(getReadCacheKey('getNamesList', { url: sheetUrl, type: type.toLowerCase() }));
+    const pairCaches = getScopedCachedBoth('fetchManualPairingData', { sheetUrl });
+    const commCaches = getScopedCachedBoth('fetchCommAttendance', { sheetUrl });
+    const namesCaches = getScopedCachedBoth('getNamesList', { url: sheetUrl, type: type.toLowerCase() });
 
-    patchPersonAttendanceInMemory(type, targetName, data, pairData, commData, namesData);
+    pairCaches.forEach(p => patchPersonAttendanceInMemory(type, targetName, data, p, null, null));
+    commCaches.forEach(c => patchPersonAttendanceInMemory(type, targetName, data, null, c, null));
+    namesCaches.forEach(n => patchPersonAttendanceInMemory(type, targetName, data, null, null, n));
 
-    // Clear person/details caches
     if (name) {
-        const personKey = getReadCacheKey('getPersonData', { url: sheetUrl, type: type.toLowerCase(), name });
-        cache.del(personKey);
+        delScopedCachedBoth('getPersonData', { url: sheetUrl, type: type.toLowerCase(), name });
     }
-    cache.del(getReadCacheKey('getOutingDetails', sheetUrl));
+    delScopedCachedBoth('getOutingDetails', sheetUrl);
 }
 
 function applyPendingMutationsToState(action, reqData, responseData) {
@@ -478,7 +646,7 @@ function applyPendingMutationsToState(action, reqData, responseData) {
                     if (p) {
                         p.volPaired = (u.op && u.volName)
                             ? mergePairingOp(p.volPaired, u.op, u.volName)
-                            : (u.volPaired != null ? String(u.volPaired).trim() : "");
+                            : (u.volPaired != null ? String(u.volPaired).trim() : '');
                         if (p.extra) p.extra.t_paired_vol = p.volPaired;
                     }
                 });
@@ -503,7 +671,7 @@ function applyPendingMutationsToState(action, reqData, responseData) {
                     if (t) {
                         t.volPaired = (u.op && u.volName)
                             ? mergePairingOp(t.volPaired, u.op, u.volName)
-                            : (u.volPaired != null ? String(u.volPaired).trim() : "");
+                            : (u.volPaired != null ? String(u.volPaired).trim() : '');
                         if (t.extra) t.extra.t_paired_vol = t.volPaired;
                     }
                 });
@@ -535,14 +703,11 @@ function applyPendingMutationsToState(action, reqData, responseData) {
 }
 
 // =========================================================
-// WEBSOCKET REAL-TIME MULTIPLAYER HUB
+// WEBSOCKET REAL-TIME MULTIPLAYER HUB (AUTHENTICATED & SCOPED)
 // =========================================================
 
-// Map<WebSocket, { clientId, sheetUrl, view, label, color, activeItem, joinedAt }>
+// Map<WebSocket, { clientId, sheetUrl, view, label, color, activeItem, isAdmin, role, joined, joinedAt, lastSeen }>
 const clients = new Map();
-
-// Store custom bus options per sheetUrl + juncture in memory so all collaborators see added/removed buses
-// Map<sheetUrl, Record<juncture, string[]>>
 const roomBusOptions = new Map();
 
 function attachRoomBusOptions(sheetUrl, commData) {
@@ -557,27 +722,33 @@ const COLLAB_COLORS = [
     '#ec4899', '#14b8a6', '#f97316', '#06b6d4'
 ];
 
-function broadcastToAll(messageObj, excludeWs = null) {
-    const raw = JSON.stringify(messageObj);
-    for (const [ws] of clients.entries()) {
-        if (ws !== excludeWs && ws.readyState === 1) {
-            try { ws.send(raw); } catch (e) {}
-        }
-    }
-}
+function broadcastScopedDelta(sheetUrl, messageObj, options = {}) {
+    const { excludeWs = null, adminOnly = false, globalBroadcast = false } = options;
+    const isGroupingDelta = messageObj && messageObj.type === 'delta:grouping';
 
-function broadcastToSheet(sheetUrl, messageObj, excludeWs = null) {
-    if (!sheetUrl) {
-        return broadcastToAll(messageObj, excludeWs);
-    }
-    const raw = JSON.stringify(messageObj);
     for (const [ws, meta] of clients.entries()) {
-        if (ws !== excludeWs && ws.readyState === 1) {
-            // Send to clients on the same sheetUrl OR on global dashboards (admin/index)
-            if (!meta.sheetUrl || meta.sheetUrl === sheetUrl || meta.view === 'admin' || meta.view === 'index') {
-                try { ws.send(raw); } catch (e) {}
-            }
+        if (ws === excludeWs || ws.readyState !== 1 || !meta.joined) continue;
+        if (adminOnly && !meta.isAdmin) continue;
+
+        if (!globalBroadcast && sheetUrl) {
+            const onSameSheet = meta.sheetUrl === sheetUrl;
+            const onGlobalAdminView = meta.isAdmin && (meta.view === 'admin' || meta.view === 'index');
+            if (!onSameSheet && !onGlobalAdminView) continue;
         }
+
+        let payloadToSend = messageObj;
+        // Strip admin-only VOLUNTEER IC updates from grouping deltas sent to non-admins
+        if (isGroupingDelta && !meta.isAdmin) {
+            const traineeOnlyUpdates = Array.isArray(messageObj.updates)
+                ? messageObj.updates.filter(u => u && (u.role === 'TRAINEE' || u.traineeName))
+                : [];
+            if (traineeOnlyUpdates.length === 0 && !messageObj.deletedGroup) continue;
+            payloadToSend = Object.assign({}, messageObj, { updates: traineeOnlyUpdates });
+        }
+
+        try {
+            ws.send(JSON.stringify(payloadToSend));
+        } catch (e) {}
     }
 }
 
@@ -586,12 +757,12 @@ function removeClientSocket(ws, shouldBroadcast = true) {
     if (!meta) return false;
     const prevSheet = meta.sheetUrl || null;
     if (meta.activeItem) {
-        broadcastToSheet(prevSheet, {
+        broadcastScopedDelta(prevSheet, {
             type: 'ephemeral:focus',
             clientId: meta.clientId,
             sheetUrl: prevSheet,
             item: null
-        }, ws);
+        }, { excludeWs: ws });
     }
     clients.delete(ws);
     if (shouldBroadcast) {
@@ -618,14 +789,12 @@ function evictDuplicateClientId(clientId, keepWs = null) {
 }
 
 function broadcastPresence() {
-    // Prune any non-open sockets first
     for (const [ws] of Array.from(clients.entries())) {
         if (ws.readyState !== 1) {
             removeClientSocket(ws, false);
         }
     }
 
-    // Deduplicate active joined users by clientId so a refreshing tab can never be double-counted
     const uniqueUsersById = new Map();
     for (const [ws, meta] of clients.entries()) {
         if (ws.readyState === 1 && meta.joined) {
@@ -635,38 +804,46 @@ function broadcastPresence() {
                 view: meta.view,
                 label: meta.label,
                 color: meta.color,
+                role: meta.isAdmin ? 'admin' : 'public',
                 activeItem: meta.activeItem || null
             });
         }
     }
 
     const allUsers = Array.from(uniqueUsersById.values());
+    const totalOnline = allUsers.length;
+    const adminOnline = allUsers.filter(u => u.role === 'admin').length;
 
     for (const [ws, meta] of clients.entries()) {
         if (ws.readyState !== 1 || !meta.joined) continue;
 
-        const sameSheetUsers = meta.sheetUrl
-            ? allUsers.filter(u => u.sheetUrl === meta.sheetUrl)
-            : allUsers;
+        const sameSheetCount = meta.sheetUrl
+            ? allUsers.filter(u => u.sheetUrl === meta.sheetUrl).length
+            : totalOnline;
+
+        // Global count across all views is shown to everyone ("● N Live"),
+        // while detailed collaborator lists are strictly Admin-only.
+        const payload = {
+            type: 'presence:state',
+            totalOnline,
+            sheetOnline: sameSheetCount,
+            adminOnline: meta.isAdmin ? adminOnline : 0,
+            users: meta.isAdmin ? allUsers : []
+        };
 
         try {
-            ws.send(JSON.stringify({
-                type: 'presence:state',
-                totalOnline: allUsers.length,
-                sheetOnline: sameSheetUsers.length,
-                users: sameSheetUsers
-            }));
+            ws.send(JSON.stringify(payload));
         } catch (e) {}
     }
 }
 
-// Server-side heartbeat & stale socket sweeper to prevent ghost sessions accumulating
+// 15s ping/pong heartbeat + 45s stale socket sweeper
 const wsHeartbeatInterval = setInterval(() => {
     const now = Date.now();
     let pruned = false;
 
     for (const [ws, meta] of Array.from(clients.entries())) {
-        const isStale = (now - (meta.lastSeen || meta.joinedAt)) > 40000;
+        const isStale = (now - (meta.lastSeen || meta.joinedAt)) > 45000;
         const isUnannounced = !meta.joined && (now - meta.joinedAt) > 15000;
 
         if (ws.readyState !== 1 || isStale || isUnannounced) {
@@ -676,7 +853,9 @@ const wsHeartbeatInterval = setInterval(() => {
             continue;
         }
 
-        try { ws.ping(); } catch (e) {
+        try {
+            ws.ping();
+        } catch (e) {
             removeClientSocket(ws, false);
             pruned = true;
             try { ws.terminate(); } catch (err) {}
@@ -698,10 +877,12 @@ wss.on('connection', (ws) => {
     const defaultMeta = {
         clientId: 'u_' + Math.random().toString(36).substring(2, 9),
         sheetUrl: null,
-        view: 'landing',
+        view: 'index',
         label: 'Collaborator',
         color,
         activeItem: null,
+        isAdmin: false,
+        role: 'public',
         joined: false,
         joinedAt: now,
         lastSeen: now
@@ -713,7 +894,7 @@ wss.on('connection', (ws) => {
         if (meta) meta.lastSeen = Date.now();
     });
 
-    ws.on('message', (rawMsg) => {
+    ws.on('message', async (rawMsg) => {
         let msg;
         try {
             msg = JSON.parse(rawMsg.toString());
@@ -728,18 +909,36 @@ wss.on('connection', (ws) => {
         switch (msg.type) {
             case 'presence:join':
             case 'presence:update': {
-                if (msg.clientId) meta.clientId = msg.clientId;
-                if (msg.sheetUrl !== undefined) meta.sheetUrl = msg.sheetUrl;
-                if (msg.view) meta.view = msg.view;
-                if (msg.label) meta.label = msg.label;
+                if (msg.clientId) meta.clientId = String(msg.clientId);
+                if (msg.sheetUrl !== undefined) meta.sheetUrl = msg.sheetUrl || null;
+                if (msg.view) meta.view = String(msg.view);
+                if (msg.label) meta.label = String(msg.label);
                 if (msg.activeItem !== undefined) meta.activeItem = msg.activeItem;
-                meta.joined = true;
 
-                // Evict any older lingering socket from the same tab/clientId before broadcasting
+                if (msg.adminKey !== undefined) {
+                    const valid = msg.adminKey ? await verifyAdminKey(String(msg.adminKey)) : false;
+                    meta.isAdmin = valid;
+                    meta.role = valid ? 'admin' : 'public';
+                }
+
+                // Socket may have closed while awaiting verifyAdminKey
+                if (!clients.has(ws) || ws.readyState !== 1) return;
+
+                meta.joined = true;
                 evictDuplicateClientId(meta.clientId, ws);
+
+                try {
+                    ws.send(JSON.stringify({
+                        type: 'presence:ack',
+                        clientId: meta.clientId,
+                        isAdmin: meta.isAdmin,
+                        role: meta.role,
+                        syncSeq: serverSyncSeq
+                    }));
+                } catch (e) {}
+
                 broadcastPresence();
 
-                // If client joined a sheet that has custom bus options, send them immediately
                 if (meta.sheetUrl && roomBusOptions.has(meta.sheetUrl)) {
                     try {
                         ws.send(JSON.stringify({
@@ -759,10 +958,9 @@ wss.on('connection', (ws) => {
                 break;
             }
 
-            // Ephemeral real-time interaction states (dragging a card, quick-editing a person)
             case 'ephemeral:focus': {
                 meta.activeItem = msg.item || null;
-                broadcastToSheet(meta.sheetUrl || msg.sheetUrl, {
+                broadcastScopedDelta(meta.sheetUrl || msg.sheetUrl, {
                     type: 'ephemeral:focus',
                     clientId: meta.clientId,
                     color: meta.color,
@@ -770,29 +968,25 @@ wss.on('connection', (ws) => {
                     view: meta.view,
                     sheetUrl: meta.sheetUrl || msg.sheetUrl,
                     item: msg.item || null
-                }, ws);
+                }, { excludeWs: ws });
                 break;
             }
 
-            // Instant 0ms optimistic mutations from clients before/during HTTP sync
             case 'live:commAttendance': {
                 const { sheetUrl, multipleUpdates } = msg;
                 if (!sheetUrl || !multipleUpdates) break;
                 touchLiveWsMutation(sheetUrl);
-                const commKey = getReadCacheKey('fetchCommAttendance', { sheetUrl });
-                const pairKey = getReadCacheKey('fetchManualPairingData', { sheetUrl });
-                const commData = cache.get(commKey);
-                if (commData) patchCommAttendanceState(commData, multipleUpdates);
-                const pairData = cache.get(pairKey);
-                if (pairData) patchPairingDataFromCommSync(pairData, multipleUpdates);
+                getScopedCachedBoth('fetchCommAttendance', { sheetUrl }).forEach(c => patchCommAttendanceState(c, multipleUpdates));
+                getScopedCachedBoth('fetchManualPairingData', { sheetUrl }).forEach(p => patchPairingDataFromCommSync(p, multipleUpdates));
 
-                broadcastToSheet(sheetUrl, {
+                broadcastScopedDelta(sheetUrl, {
                     type: 'delta:commAttendance',
                     sheetUrl,
                     multipleUpdates,
                     senderId: msg.senderId || meta.clientId,
+                    syncSeq: bumpSyncSeq(),
                     timestamp: Date.now()
-                }, ws);
+                }, { excludeWs: ws });
                 break;
             }
 
@@ -806,7 +1000,7 @@ wss.on('connection', (ws) => {
                 let opts = Array.isArray(currentMap[juncture]) ? [...currentMap[juncture]] : null;
                 if (!opts) {
                     const set = new Set(['Bus 1']);
-                    const commData = cache.get(getReadCacheKey('fetchCommAttendance', { sheetUrl }));
+                    const commData = getScopedCachedBoth('fetchCommAttendance', { sheetUrl })[0];
                     if (commData && commData.busAttendance && commData.busAttendance[juncture]) {
                         Object.values(commData.busAttendance[juncture]).forEach(b => {
                             if (b && String(b).trim()) set.add(String(b).trim());
@@ -828,43 +1022,52 @@ wss.on('connection', (ws) => {
                 opts.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
                 currentMap[juncture] = opts;
 
-                const commData = cache.get(getReadCacheKey('fetchCommAttendance', { sheetUrl }));
-                if (commData && commData.success) attachRoomBusOptions(sheetUrl, commData);
+                getScopedCachedBoth('fetchCommAttendance', { sheetUrl }).forEach(c => attachRoomBusOptions(sheetUrl, c));
 
                 const sentSorted = Array.isArray(busOptions)
                     ? [...busOptions].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
                     : [];
                 const mergedDiffersFromSender = JSON.stringify(opts) !== JSON.stringify(sentSorted);
 
-                broadcastToSheet(sheetUrl, {
+                broadcastScopedDelta(sheetUrl, {
                     type: 'delta:busOptions',
                     sheetUrl,
                     juncture,
                     busOptions: opts,
                     senderId: msg.senderId || meta.clientId,
                     forceApply: mergedDiffersFromSender,
+                    syncSeq: bumpSyncSeq(),
                     timestamp: Date.now()
-                }, mergedDiffersFromSender ? null : ws);
+                }, { excludeWs: mergedDiffersFromSender ? null : ws });
                 break;
             }
 
             case 'live:pairing': {
+                if (!meta.isAdmin) {
+                    try { ws.send(JSON.stringify({ type: 'auth:error', message: 'Admin authentication required for pairing edits.' })); } catch (e) {}
+                    break;
+                }
                 const { sheetUrl, updates } = msg;
                 if (!sheetUrl || !Array.isArray(updates)) break;
                 touchLiveWsMutation(sheetUrl);
                 patchStatesOnPairingUpdate(sheetUrl, updates);
 
-                broadcastToSheet(sheetUrl, {
+                broadcastScopedDelta(sheetUrl, {
                     type: 'delta:pairing',
                     sheetUrl,
                     updates,
                     senderId: msg.senderId || meta.clientId,
+                    syncSeq: bumpSyncSeq(),
                     timestamp: Date.now()
-                }, ws);
+                }, { excludeWs: ws });
                 break;
             }
 
             case 'live:grouping': {
+                if (!meta.isAdmin) {
+                    try { ws.send(JSON.stringify({ type: 'auth:error', message: 'Admin authentication required for grouping edits.' })); } catch (e) {}
+                    break;
+                }
                 const { sheetUrl, updates, activeGroups, deletedGroup } = msg;
                 if (!sheetUrl) break;
                 touchLiveWsMutation(sheetUrl);
@@ -872,15 +1075,16 @@ wss.on('connection', (ws) => {
                     patchStatesOnGroupingUpdate(sheetUrl, updates);
                 }
 
-                broadcastToSheet(sheetUrl, {
+                broadcastScopedDelta(sheetUrl, {
                     type: 'delta:grouping',
                     sheetUrl,
                     updates: updates || [],
                     activeGroups: activeGroups || null,
                     deletedGroup: deletedGroup || null,
                     senderId: msg.senderId || meta.clientId,
+                    syncSeq: bumpSyncSeq(),
                     timestamp: Date.now()
-                }, ws);
+                }, { excludeWs: ws });
                 break;
             }
 
@@ -891,7 +1095,7 @@ wss.on('connection', (ws) => {
                 touchLiveWsMutation(sheetUrl);
                 patchStatesOnPersonAttendanceUpdate(sheetUrl, role, targetName, data);
 
-                broadcastToSheet(sheetUrl, {
+                broadcastScopedDelta(sheetUrl, {
                     type: 'delta:personAttendance',
                     sheetUrl,
                     role,
@@ -899,8 +1103,9 @@ wss.on('connection', (ws) => {
                     targetName,
                     data,
                     senderId: msg.senderId || meta.clientId,
+                    syncSeq: bumpSyncSeq(),
                     timestamp: Date.now()
-                }, ws);
+                }, { excludeWs: ws });
                 break;
             }
 
@@ -911,53 +1116,13 @@ wss.on('connection', (ws) => {
         }
     });
 
-    ws.on('close', () => {
-        removeClientSocket(ws, true);
-    });
-
-    ws.on('error', () => {
-        removeClientSocket(ws, true);
-    });
+    ws.on('close', () => removeClientSocket(ws, true));
+    ws.on('error', () => removeClientSocket(ws, true));
 });
 
 // =========================================================
-// GAS FETCH HELPER
+// READ ENGINE WITH ROLE-SCOPED CACHE & READ COLLAPSING
 // =========================================================
-
-async function fetchFromGAS(action, data, maxAttempts = 3) {
-    const payload = JSON.stringify({ action, data });
-    let lastError = null;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-            const gasResponse = await _fetch(config.GAS_BACKEND_URL, {
-                method: 'POST',
-                body: payload,
-                headers: {
-                    'Content-Type': 'text/plain;charset=utf-8',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
-                },
-                redirect: 'follow'
-            });
-
-            const text = await gasResponse.text();
-            try {
-                return JSON.parse(text);
-            } catch (e) {
-                const errorMsg = "Invalid JSON from GAS: " + text.substring(0, 100);
-                console.warn(`[WARN] ${action} attempt ${attempt} failed: ${errorMsg}`);
-                lastError = new Error(errorMsg);
-                if (attempt < maxAttempts) await new Promise(res => setTimeout(res, attempt * 1000));
-            }
-        } catch (err) {
-            console.warn(`[WARN] ${action} attempt ${attempt} network error: ${err.message}`);
-            lastError = err;
-            if (attempt < maxAttempts) await new Promise(res => setTimeout(res, attempt * 1000));
-        }
-    }
-    throw lastError;
-}
-
 function getOutingThresholdDateNum() {
     const d = new Date();
     d.setDate(d.getDate() - 1);
@@ -991,12 +1156,13 @@ function filterRecentOutingSheets(resObj) {
     return resObj;
 }
 
-async function executeReadAction(action, data, bypassCache = false) {
-    const cacheKey = getReadCacheKey(action, data);
+async function executeReadAction(action, data, options = {}) {
+    const { scope = 'public', bypassCache = false, adminKey = '' } = options;
+    const cacheKey = getReadCacheKey(scope, action, data);
     const sheetUrl = (data && typeof data === 'object') ? (data.sheetUrl || data.url) : (typeof data === 'string' ? data : null);
 
     if (!bypassCache) {
-        const cachedResponse = cache.get(cacheKey);
+        const cachedResponse = stateCache.get(cacheKey);
         if (cachedResponse) {
             const patched = applyPendingMutationsToState(action, data, cachedResponse);
             return action === 'getRecentOutingSheets'
@@ -1005,8 +1171,8 @@ async function executeReadAction(action, data, bypassCache = false) {
         }
     }
 
-    if (inFlightRequests.has(cacheKey)) {
-        const res = await inFlightRequests.get(cacheKey);
+    if (inFlightReads.has(cacheKey)) {
+        const res = await inFlightReads.get(cacheKey);
         const patched = applyPendingMutationsToState(action, data, res);
         return action === 'getRecentOutingSheets'
             ? filterRecentOutingSheets(patched)
@@ -1015,8 +1181,8 @@ async function executeReadAction(action, data, bypassCache = false) {
 
     const fetchPromise = (async () => {
         const readStartedAt = Date.now();
-        const parsed = await fetchFromGAS(action, data, 3);
-        const existingCached = cache.get(cacheKey);
+        const parsed = await fetchFromGAS(action, data, { maxAttempts: 3, adminKey });
+        const existingCached = stateCache.get(cacheKey);
         if (bypassCache && sheetUrl && (lastLiveWsMutationAt.get(sheetUrl) || 0) > readStartedAt && existingCached) {
             const kept = applyPendingMutationsToState(action, data, existingCached);
             return action === 'fetchCommAttendance' ? attachRoomBusOptions(sheetUrl, kept) : kept;
@@ -1028,86 +1194,34 @@ async function executeReadAction(action, data, bypassCache = false) {
             patched = attachRoomBusOptions(sheetUrl, patched);
         }
         if (patched && patched.success !== false) {
-            cache.set(cacheKey, patched);
+            stateCache.set(cacheKey, patched);
         }
         return patched;
     })();
 
-    inFlightRequests.set(cacheKey, fetchPromise);
+    inFlightReads.set(cacheKey, fetchPromise);
     try {
         return await fetchPromise;
     } finally {
-        inFlightRequests.delete(cacheKey);
+        inFlightReads.delete(cacheKey);
     }
 }
 
 // =========================================================
-// BACKGROUND LIVE SHEET WATCHER FOR ACTIVE COLLABORATORS
-// Detects external Google Sheet edits and pushes live diffs
-// =========================================================
-
-setInterval(async () => {
-    if (writeQueue.isBusy) return;
-
-    const activeSheets = new Map(); // sheetUrl -> Set<views>
-    for (const [ws, meta] of clients.entries()) {
-        if (ws.readyState === 1 && meta.sheetUrl) {
-            if (!activeSheets.has(meta.sheetUrl)) activeSheets.set(meta.sheetUrl, new Set());
-            activeSheets.get(meta.sheetUrl).add(meta.view);
-        }
-    }
-
-    for (const [sheetUrl, views] of activeSheets.entries()) {
-        const lastWsAt = lastLiveWsMutationAt.get(sheetUrl) || 0;
-        if (writeQueue.isBusy || pendingServerMutations.has(sheetUrl) || (Date.now() - lastWsAt < 3000)) continue;
-
-        try {
-            if (views.has('tracker')) {
-                const commKey = getReadCacheKey('fetchCommAttendance', { sheetUrl });
-                const oldComm = cache.get(commKey);
-                const oldStr = oldComm ? JSON.stringify(oldComm) : null;
-                const pollStartedAt = Date.now();
-                const freshComm = await executeReadAction('fetchCommAttendance', { sheetUrl }, true);
-                if (freshComm && freshComm.success && !pendingServerMutations.has(sheetUrl) && (lastLiveWsMutationAt.get(sheetUrl) || 0) <= pollStartedAt) {
-                    const newStr = JSON.stringify(freshComm);
-                    if (oldStr !== newStr) {
-                        broadcastToSheet(sheetUrl, {
-                            type: 'state:commAttendance',
-                            sheetUrl,
-                            data: freshComm,
-                            timestamp: Date.now()
-                        });
-                    }
-                }
-            }
-
-            if (views.has('pairing') || views.has('grouping')) {
-                const pairKey = getReadCacheKey('fetchManualPairingData', { sheetUrl });
-                const oldPair = cache.get(pairKey);
-                const oldStr = oldPair ? JSON.stringify(oldPair) : null;
-                const pollStartedAt = Date.now();
-                const freshPair = await executeReadAction('fetchManualPairingData', { sheetUrl }, true);
-                if (freshPair && freshPair.success && !pendingServerMutations.has(sheetUrl) && (lastLiveWsMutationAt.get(sheetUrl) || 0) <= pollStartedAt) {
-                    const newStr = JSON.stringify(freshPair);
-                    if (oldStr !== newStr) {
-                        broadcastToSheet(sheetUrl, {
-                            type: 'state:pairingData',
-                            sheetUrl,
-                            data: freshPair.data,
-                            timestamp: Date.now()
-                        });
-                    }
-                }
-            }
-        } catch (e) {}
-    }
-}, 8000);
-
-// =========================================================
 // EXPRESS API ROUTES
 // =========================================================
-
 app.use(express.text({ type: '*/*', limit: '50mb' }));
+
+app.get('/api/health', (req, res) => {
+    res.json({
+        ok: true,
+        env: config.ENV,
+        clients: clients.size,
+        queueDepth: writeQueue.depth,
+        syncSeq: serverSyncSeq,
+        uptimeSec: Math.round(process.uptime())
+    });
+});
 
 app.post('/api/presence/leave', (req, res) => {
     try {
@@ -1128,205 +1242,394 @@ app.post('/api', async (req, res) => {
         return res.status(400).json({ success: false, message: 'Invalid JSON body' });
     }
 
-    const { action, data, clientId } = parsedBody;
+    const { action, data, clientId } = parsedBody || {};
+    const adminKey = String(parsedBody.adminKey || (data && typeof data === 'object' ? data.adminKey : '') || '');
+
     if (!action) {
         return res.status(400).json({ success: false, message: 'Missing action' });
     }
 
-    if (action === 'forceBackendRefresh') {
-        console.log(`[CACHE CLEARED] via forceBackendRefresh`);
-        cache.flushAll();
+    // Direct lightweight getSyncState served from RAM when available (0ms)
+    if (action === 'getSyncState') {
+        const isAdmin = adminKey ? await verifyAdminKey(adminKey) : false;
+        return res.json({
+            success: true,
+            status: 'success',
+            seq: serverSyncSeq,
+            changed: false,
+            global: Date.now(),
+            domains: {},
+            events: [],
+            authInfo: { isAdmin }
+        });
     }
 
-    const isRead = READ_ACTIONS.includes(action);
+    // Verify password action (also warms authCache)
+    if (action === 'verifyAdminPassword') {
+        const isValid = await verifyAdminKey(String(data || ''));
+        return res.json(isValid);
+    }
 
-    if (isRead) {
+    // Enforce Admin auth server-side on all Admin-only actions
+    let isAdmin = false;
+    if (ADMIN_ONLY_ACTIONS.has(action)) {
+        const keyToVerify = action === 'changeAdminPassword' && data && data.currentPassword
+            ? String(data.currentPassword)
+            : adminKey;
+        isAdmin = await verifyAdminKey(keyToVerify);
+        if (!isAdmin) {
+            return res.status(401).json({
+                success: false,
+                authError: true,
+                message: 'Admin authentication required.'
+            });
+        }
+    } else if (adminKey) {
+        isAdmin = await verifyAdminKey(adminKey);
+    }
+
+    const scope = isAdmin ? 'admin' : 'public';
+
+    if (action === 'forceBackendRefresh') {
+        console.log('[CACHE] Flushed via forceBackendRefresh');
+        stateCache.flushAll();
+    }
+
+    if (READ_ACTIONS.has(action)) {
         try {
-            const response = await executeReadAction(action, data, false);
+            const response = await executeReadAction(action, data, { scope, bypassCache: false, adminKey });
             return res.json(response);
         } catch (err) {
-            console.error(`[ERROR] ${action}:`, err.message);
+            console.error(`[ERROR] Read ${action}:`, err.message);
             return res.status(500).json({ success: false, message: 'Server Error contacting backend' });
         }
-    } else {
-        // =========================================================
-        // WRITE ACTIONS:
-        // 1. Apply in-memory patch immediately
-        // 2. Broadcast delta to all WebSocket clients immediately
-        // 3. Queue write to GAS and reconcile state when complete
-        // =========================================================
-        console.log(`[QUEUE] Processing write action: ${action}`);
+    }
 
-        const sheetUrl = (data && typeof data === 'object') ? (data.sheetUrl || data.url) : (typeof data === 'string' ? data : null);
-        let mutationId = null;
+    const sheetUrl = (data && typeof data === 'object') ? (data.sheetUrl || data.url) : (typeof data === 'string' ? data : null);
 
-        if (action === 'syncCommAttendance' && data && data.sheetUrl && data.multipleUpdates) {
-            mutationId = addPendingServerMutation(data.sheetUrl, action, data);
-            const commKey = getReadCacheKey('fetchCommAttendance', { sheetUrl: data.sheetUrl });
-            const pairKey = getReadCacheKey('fetchManualPairingData', { sheetUrl: data.sheetUrl });
-            const commData = cache.get(commKey);
-            if (commData) patchCommAttendanceState(commData, data.multipleUpdates);
-            const pairData = cache.get(pairKey);
-            if (pairData) patchPairingDataFromCommSync(pairData, data.multipleUpdates);
+    // =========================================================
+    // 0ms OPTIMISTIC WRITES + FIFO BACKGROUND GAS QUEUE
+    // =========================================================
+    if (action === 'syncCommAttendance' && data && data.sheetUrl && data.multipleUpdates) {
+        const mutationId = addPendingServerMutation(data.sheetUrl, action, data);
+        touchLiveWsMutation(data.sheetUrl);
+        getScopedCachedBoth('fetchCommAttendance', { sheetUrl: data.sheetUrl }).forEach(c => patchCommAttendanceState(c, data.multipleUpdates));
+        getScopedCachedBoth('fetchManualPairingData', { sheetUrl: data.sheetUrl }).forEach(p => patchPairingDataFromCommSync(p, data.multipleUpdates));
 
-            broadcastToSheet(data.sheetUrl, {
-                type: 'delta:commAttendance',
-                sheetUrl: data.sheetUrl,
-                multipleUpdates: data.multipleUpdates,
-                senderId: clientId || null,
-                timestamp: Date.now()
-            });
-        } else if (action === 'syncManualPairingUpdates' && data && data.sheetUrl && data.updates) {
-            mutationId = addPendingServerMutation(data.sheetUrl, action, data);
-            patchStatesOnPairingUpdate(data.sheetUrl, data.updates);
+        const seq = bumpSyncSeq();
+        broadcastScopedDelta(data.sheetUrl, {
+            type: 'delta:commAttendance',
+            sheetUrl: data.sheetUrl,
+            multipleUpdates: data.multipleUpdates,
+            senderId: clientId || null,
+            syncSeq: seq,
+            timestamp: Date.now()
+        });
 
-            broadcastToSheet(data.sheetUrl, {
-                type: 'delta:pairing',
-                sheetUrl: data.sheetUrl,
-                updates: data.updates,
-                senderId: clientId || null,
-                timestamp: Date.now()
-            });
-        } else if (action === 'syncManualGroupingUpdates' && data && data.sheetUrl && data.updates) {
-            mutationId = addPendingServerMutation(data.sheetUrl, action, data);
-            patchStatesOnGroupingUpdate(data.sheetUrl, data.updates);
+        writeQueue.add(async () => {
+            try {
+                await fetchFromGAS(action, data, { maxAttempts: 3, adminKey, clientId });
+            } catch (err) {
+                console.error(`[QUEUE ERROR] ${action}:`, err.message);
+            } finally {
+                removePendingServerMutation(data.sheetUrl, mutationId);
+            }
+        });
 
-            broadcastToSheet(data.sheetUrl, {
-                type: 'delta:grouping',
-                sheetUrl: data.sheetUrl,
-                updates: data.updates,
-                senderId: clientId || null,
-                timestamp: Date.now()
-            });
-        } else if (action === 'submitAttendanceData' && data && data.sheetUrl) {
-            mutationId = addPendingServerMutation(data.sheetUrl, action, data);
-            patchStatesOnPersonAttendanceUpdate(data.sheetUrl, data.type, data.targetName, data.data);
+        return res.json({ success: true, optimistic: true, syncSeq: seq });
+    }
 
-            broadcastToSheet(data.sheetUrl, {
-                type: 'delta:personAttendance',
-                sheetUrl: data.sheetUrl,
-                role: data.type,
-                personType: data.type,
-                targetName: data.targetName,
-                data: data.data,
-                senderId: clientId || null,
-                timestamp: Date.now()
-            });
-        }
+    if (action === 'syncManualPairingUpdates' && data && data.sheetUrl && Array.isArray(data.updates)) {
+        const mutationId = addPendingServerMutation(data.sheetUrl, action, data);
+        touchLiveWsMutation(data.sheetUrl);
+        patchStatesOnPairingUpdate(data.sheetUrl, data.updates);
 
-        try {
-            const response = await writeQueue.add(async () => {
-                try {
-                    if (action === 'syncManualPairingUpdates' && data && data.sheetUrl && Array.isArray(data.updates) && data.updates.some(u => u && u.op && u.volName)) {
-                        const pairKey = getReadCacheKey('fetchManualPairingData', { sheetUrl: data.sheetUrl });
-                        if (!cache.get(pairKey)) {
-                            await executeReadAction('fetchManualPairingData', { sheetUrl: data.sheetUrl }, false);
-                        }
-                        patchStatesOnPairingUpdate(data.sheetUrl, data.updates);
-                    }
+        const seq = bumpSyncSeq();
+        broadcastScopedDelta(data.sheetUrl, {
+            type: 'delta:pairing',
+            sheetUrl: data.sheetUrl,
+            updates: data.updates,
+            senderId: clientId || null,
+            syncSeq: seq,
+            timestamp: Date.now()
+        });
 
-                    const parsed = await fetchFromGAS(action, data, 3);
+        writeQueue.add(async () => {
+            try {
+                if (data.updates.some(u => u && u.op && u.volName) && !stateCache.get(getReadCacheKey('admin', 'fetchManualPairingData', { sheetUrl: data.sheetUrl }))) {
+                    await executeReadAction('fetchManualPairingData', { sheetUrl: data.sheetUrl }, { scope: 'admin', bypassCache: false, adminKey });
+                    patchStatesOnPairingUpdate(data.sheetUrl, data.updates);
+                }
+                await fetchFromGAS(action, data, { maxAttempts: 3, adminKey, clientId });
+            } catch (err) {
+                console.error(`[QUEUE ERROR] ${action}:`, err.message);
+            } finally {
+                removePendingServerMutation(data.sheetUrl, mutationId);
+            }
+        });
 
-                    // Post-write cache management & reconciliation broadcasts
-                    if (action === 'addCommJuncture' || action === 'deleteCommJuncture') {
-                        if (parsed && parsed.success && sheetUrl) {
-                            applyPendingMutationsToState('fetchCommAttendance', { sheetUrl }, parsed);
-                            attachRoomBusOptions(sheetUrl, parsed);
-                            const commKey = getReadCacheKey('fetchCommAttendance', { sheetUrl });
-                            cache.set(commKey, parsed);
-                            broadcastToSheet(sheetUrl, {
-                                type: 'state:commAttendance',
-                                sheetUrl,
-                                data: parsed,
-                                senderId: clientId || null,
-                                timestamp: Date.now()
-                            });
-                        }
-                    } else if (action === 'runAutoPairing' || action === 'runAutoGrouping') {
-                        if (parsed && parsed.success && sheetUrl) {
-                            cache.del(getReadCacheKey('fetchManualPairingData', { sheetUrl }));
-                            cache.del(getReadCacheKey('fetchCommAttendance', { sheetUrl }));
-                            cache.del(getReadCacheKey('getOutingDetails', sheetUrl));
-                            // Pre-warm and broadcast updated pairing & comm state
-                            Promise.all([
-                                executeReadAction('fetchManualPairingData', { sheetUrl }, true),
-                                executeReadAction('fetchCommAttendance', { sheetUrl }, true)
-                            ]).then(([freshPair, freshComm]) => {
-                                if (freshPair && freshPair.success) {
-                                    broadcastToSheet(sheetUrl, {
-                                        type: 'state:pairingData',
-                                        sheetUrl,
-                                        data: freshPair.data,
-                                        timestamp: Date.now()
-                                    });
-                                }
-                                if (freshComm && freshComm.success) {
-                                    broadcastToSheet(sheetUrl, {
-                                        type: 'state:commAttendance',
-                                        sheetUrl,
-                                        data: freshComm,
-                                        timestamp: Date.now()
-                                    });
-                                }
-                            }).catch(() => {});
-                        }
-                    } else if (action === 'submitAttendanceData') {
-                        if (parsed && parsed.success && sheetUrl) {
-                            // Refresh live stats and pairing/comm caches in background so Comm Dashboard & Trackers have full server-computed fields
-                            cache.del(getReadCacheKey('getOutingDetails', sheetUrl));
-                            executeReadAction('getOutingDetails', sheetUrl, true).then(freshStats => {
-                                if (freshStats && freshStats.success) {
-                                    broadcastToSheet(sheetUrl, {
-                                        type: 'state:outingStats',
-                                        sheetUrl,
-                                        statsData: freshStats,
-                                        timestamp: Date.now()
-                                    });
-                                }
-                            }).catch(() => {});
-                        }
-                    } else if (action === 'createOuting' || action === 'updateOuting' || action === 'forceBackendRefresh') {
-                        cache.flushAll();
-                        executeReadAction('getRecentOutingSheets', null, true).then(freshOutings => {
-                            if (freshOutings && freshOutings.success) {
-                                broadcastToAll({
-                                    type: 'global:outingsUpdated',
-                                    sheets: freshOutings.data,
-                                    sheetUrl: sheetUrl || null,
+        return res.json({ success: true, optimistic: true, syncSeq: seq });
+    }
+
+    if (action === 'syncManualGroupingUpdates' && data && data.sheetUrl && Array.isArray(data.updates)) {
+        const mutationId = addPendingServerMutation(data.sheetUrl, action, data);
+        touchLiveWsMutation(data.sheetUrl);
+        patchStatesOnGroupingUpdate(data.sheetUrl, data.updates);
+
+        const seq = bumpSyncSeq();
+        broadcastScopedDelta(data.sheetUrl, {
+            type: 'delta:grouping',
+            sheetUrl: data.sheetUrl,
+            updates: data.updates,
+            senderId: clientId || null,
+            syncSeq: seq,
+            timestamp: Date.now()
+        });
+
+        writeQueue.add(async () => {
+            try {
+                await fetchFromGAS(action, data, { maxAttempts: 3, adminKey, clientId });
+            } catch (err) {
+                console.error(`[QUEUE ERROR] ${action}:`, err.message);
+            } finally {
+                removePendingServerMutation(data.sheetUrl, mutationId);
+            }
+        });
+
+        return res.json({ success: true, optimistic: true, syncSeq: seq });
+    }
+
+    if (action === 'submitAttendanceData' && data && data.sheetUrl) {
+        const mutationId = addPendingServerMutation(data.sheetUrl, action, data);
+        touchLiveWsMutation(data.sheetUrl);
+        patchStatesOnPersonAttendanceUpdate(data.sheetUrl, data.type, data.targetName, data.data);
+
+        const seq = bumpSyncSeq();
+        broadcastScopedDelta(data.sheetUrl, {
+            type: 'delta:personAttendance',
+            sheetUrl: data.sheetUrl,
+            role: data.type,
+            personType: data.type,
+            targetName: data.targetName,
+            data: data.data,
+            senderId: clientId || null,
+            syncSeq: seq,
+            timestamp: Date.now()
+        });
+
+        writeQueue.add(async () => {
+            try {
+                const parsed = await fetchFromGAS(action, data, { maxAttempts: 3, adminKey, clientId });
+                if (parsed && parsed.success && data.sheetUrl) {
+                    delScopedCachedBoth('getOutingDetails', data.sheetUrl);
+                    // Only refresh admin stats if an admin is actively viewing dashboard
+                    const hasAdminDashboard = Array.from(clients.values()).some(m => m.isAdmin && m.view === 'admin');
+                    if (hasAdminDashboard && adminKey) {
+                        executeReadAction('getOutingDetails', data.sheetUrl, { scope: 'admin', bypassCache: true, adminKey }).then(freshStats => {
+                            if (freshStats && freshStats.success) {
+                                broadcastScopedDelta(data.sheetUrl, {
+                                    type: 'state:outingStats',
+                                    sheetUrl: data.sheetUrl,
+                                    statsData: freshStats,
+                                    details: freshStats,
                                     timestamp: Date.now()
-                                });
+                                }, { adminOnly: true });
                             }
                         }).catch(() => {});
-                    } else if (action === 'saveAppSettings') {
-                        cache.del(getReadCacheKey('getAppSettings', null));
-                        cache.set(getReadCacheKey('getAppSettings', null), data);
-                        broadcastToAll({
-                            type: 'global:settingsUpdated',
-                            settings: data,
-                            timestamp: Date.now()
-                        });
                     }
+                }
+            } catch (err) {
+                console.error(`[QUEUE ERROR] ${action}:`, err.message);
+            } finally {
+                removePendingServerMutation(data.sheetUrl, mutationId);
+            }
+        });
 
-                    return parsed;
-                } finally {
-                    if (mutationId && sheetUrl) {
-                        removePendingServerMutation(sheetUrl, mutationId);
-                    }
+        return res.json({ success: true, optimistic: true, message: 'Attendance updated successfully!', syncSeq: seq });
+    }
+
+    if (action === 'saveAppSettings' && data && typeof data === 'object') {
+        const warmSettings = stateCache.get(getReadCacheKey('admin', 'getAppSettings', null)) || stateCache.get(getReadCacheKey('public', 'getAppSettings', null));
+        if (warmSettings) {
+            setScopedCachedBoth('getAppSettings', null, data);
+            const seq = bumpSyncSeq();
+            broadcastScopedDelta(null, {
+                type: 'global:settingsUpdated',
+                settings: data,
+                senderId: clientId || null,
+                syncSeq: seq,
+                timestamp: Date.now()
+            }, { globalBroadcast: true });
+
+            writeQueue.add(async () => {
+                try {
+                    await fetchFromGAS(action, data, { maxAttempts: 3, adminKey, clientId });
+                } catch (err) {
+                    console.error('[QUEUE ERROR] saveAppSettings:', err.message);
                 }
             });
 
-            return res.json(response);
-        } catch (err) {
-            console.error(`[ERROR] Write action ${action} failed:`, err.message);
-            return res.status(500).json({ success: false, message: 'Server Error on Write' });
+            return res.json({ success: true, optimistic: true, message: 'Settings saved successfully!', syncSeq: seq });
         }
+    }
+
+    // =========================================================
+    // SYNCHRONOUS QUEUED WRITES (Structural / Auth / Cold Settings)
+    // =========================================================
+    try {
+        const response = await writeQueue.add(async () => {
+            const parsed = await fetchFromGAS(action, data, { maxAttempts: 3, adminKey, clientId });
+
+            if (action === 'addCommJuncture' || action === 'deleteCommJuncture') {
+                if (parsed && parsed.success && sheetUrl) {
+                    applyPendingMutationsToState('fetchCommAttendance', { sheetUrl }, parsed);
+                    attachRoomBusOptions(sheetUrl, parsed);
+                    setScopedCachedBoth('fetchCommAttendance', { sheetUrl }, parsed);
+                    broadcastScopedDelta(sheetUrl, {
+                        type: 'state:commAttendance',
+                        sheetUrl,
+                        data: parsed,
+                        senderId: clientId || null,
+                        syncSeq: bumpSyncSeq(),
+                        timestamp: Date.now()
+                    });
+                }
+            } else if (action === 'runAutoPairing' || action === 'runAutoGrouping') {
+                if (parsed && parsed.success && sheetUrl) {
+                    delScopedCachedBoth('fetchManualPairingData', { sheetUrl });
+                    delScopedCachedBoth('fetchCommAttendance', { sheetUrl });
+                    delScopedCachedBoth('getOutingDetails', sheetUrl);
+                    Promise.all([
+                        executeReadAction('fetchManualPairingData', { sheetUrl }, { scope: 'admin', bypassCache: true, adminKey }),
+                        executeReadAction('fetchCommAttendance', { sheetUrl }, { scope: 'public', bypassCache: true })
+                    ]).then(([freshPair, freshComm]) => {
+                        if (freshPair && freshPair.success) {
+                            broadcastScopedDelta(sheetUrl, {
+                                type: 'state:pairingData',
+                                sheetUrl,
+                                data: freshPair.data,
+                                syncSeq: bumpSyncSeq(),
+                                timestamp: Date.now()
+                            }, { adminOnly: true });
+                        }
+                        if (freshComm && freshComm.success) {
+                            setScopedCachedBoth('fetchCommAttendance', { sheetUrl }, freshComm);
+                            broadcastScopedDelta(sheetUrl, {
+                                type: 'state:commAttendance',
+                                sheetUrl,
+                                data: freshComm,
+                                syncSeq: bumpSyncSeq(),
+                                timestamp: Date.now()
+                            });
+                        }
+                    }).catch(() => {});
+                }
+            } else if (action === 'createOuting' || action === 'updateOuting' || action === 'forceBackendRefresh') {
+                stateCache.flushAll();
+                executeReadAction('getRecentOutingSheets', null, { scope: 'public', bypassCache: true }).then(freshOutings => {
+                    if (freshOutings && freshOutings.success) {
+                        setScopedCachedBoth('getRecentOutingSheets', null, freshOutings);
+                        broadcastScopedDelta(null, {
+                            type: 'global:outingsUpdated',
+                            sheets: freshOutings.data,
+                            sheetUrl: sheetUrl || null,
+                            syncSeq: bumpSyncSeq(),
+                            timestamp: Date.now()
+                        }, { globalBroadcast: true });
+                    }
+                }).catch(() => {});
+            } else if (action === 'saveAppSettings') {
+                if (parsed && parsed.success) {
+                    setScopedCachedBoth('getAppSettings', null, data);
+                    broadcastScopedDelta(null, {
+                        type: 'global:settingsUpdated',
+                        settings: data,
+                        senderId: clientId || null,
+                        syncSeq: bumpSyncSeq(),
+                        timestamp: Date.now()
+                    }, { globalBroadcast: true });
+                }
+            } else if (action === 'changeAdminPassword') {
+                if (parsed && parsed.success) {
+                    authCache.flushAll();
+                    if (data && data.newPassword) {
+                        authCache.set(hashAdminKey(data.newPassword), true, 120);
+                    }
+                }
+            }
+
+            return parsed;
+        });
+
+        return res.json(response);
+    } catch (err) {
+        console.error(`[ERROR] Write action ${action} failed:`, err.message);
+        return res.status(500).json({ success: false, message: 'Server Error on Write' });
     }
 });
 
-// Serve static files from the root directory
-app.use(express.static(__dirname));
+// =========================================================
+// STRICT STATIC FILE ALLOWLIST (404 on server.js, package.json, backend/Code.js, etc.)
+// =========================================================
+app.use('/frontend', express.static(path.join(__dirname, 'frontend'), { dotfiles: 'deny' }));
+app.use('/assets', express.static(path.join(__dirname, 'assets'), { dotfiles: 'deny' }));
 
-server.listen(port, '0.0.0.0', () => {
-    console.log(`Server & Real-Time Collaboration Hub listening on port ${port}`);
-    console.log(`Proxying API requests to GAS: ${config.GAS_BACKEND_URL}`);
+app.get('/backend/config.js', (req, res) => {
+    res.sendFile(path.join(__dirname, 'backend', 'config.js'));
+});
+
+app.get('/favicon.ico', (req, res) => {
+    res.sendFile(path.join(__dirname, 'assets', 'icon-192.png'));
+});
+
+app.get('/', (req, res) => {
+    res.sendFile(path.join(__dirname, 'index.html'));
+});
+
+app.get('/:file', (req, res, next) => {
+    const file = String(req.params.file || '');
+    if (ALLOWED_ROOT_FILES.has(file)) {
+        return res.sendFile(path.join(__dirname, file));
+    }
+    return next();
+});
+
+// Explicit 404 for all non-allowlisted paths (blocks /server.js, /package.json, /backend/Code.js, etc.)
+app.use((req, res) => {
+    res.status(404).send('Not Found');
+});
+
+// =========================================================
+// GRACEFUL SHUTDOWN (Drain pending GAS writes before exit)
+// =========================================================
+let isShuttingDown = false;
+async function gracefulShutdown(signal) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[SHUTDOWN] Received ${signal}. Draining ${writeQueue.depth} pending GAS write(s)...`);
+
+    clearInterval(wsHeartbeatInterval);
+    for (const [ws] of Array.from(clients.entries())) {
+        try { ws.close(1001, 'Server shutting down'); } catch (e) {}
+    }
+
+    server.close(() => {});
+
+    try {
+        await Promise.race([
+            writeQueue.drain(),
+            new Promise(resolve => setTimeout(resolve, 15000))
+        ]);
+    } catch (e) {}
+
+    console.log('[SHUTDOWN] Drain complete. Exiting.');
+    process.exit(0);
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+server.listen(PORT, '0.0.0.0', () => {
+    console.log(`MYG Real-Time Collaboration Server listening on http://0.0.0.0:${PORT} (${config.ENV})`);
+    console.log(`GAS Backend: ${config.GAS_BACKEND_URL}`);
 });

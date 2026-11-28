@@ -1,4 +1,4 @@
-const CACHE_NAME = 'myg-pwa-cache-v17';
+const CACHE_NAME = 'myg-pwa-cache-v18';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -12,6 +12,7 @@ const ASSETS_TO_CACHE = [
   './backend/config.js',
   './frontend/js/state.js',
   './frontend/js/api.js',
+  './frontend/js/live-sync.js',
   './frontend/js/ui.js',
   './frontend/js/auth.js',
   './frontend/js/dnd.js',
@@ -51,7 +52,10 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
-  if (event.request.url.includes('script.google.com') || event.request.url.includes('/api/')) return;
+  const reqUrl = new URL(event.request.url);
+  if (reqUrl.hostname.includes('script.google.com') || reqUrl.pathname === '/api' || reqUrl.pathname.startsWith('/api/')) {
+    return;
+  }
 
   // Network-First Strategy with Cache Fallback so collaborative clients always get latest code & UI
   event.respondWith(

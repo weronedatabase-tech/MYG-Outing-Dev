@@ -5,6 +5,7 @@ currentJuncture: null,
 selectedGroups: [],
 selectedMeets: [],
 selectedDismissals: [],
+onlyUnpaired: false,
 searchQuery: ""
 }; 
 
@@ -597,7 +598,7 @@ meetingLocs: Array.from(document.getElementsByName('editMeetingLoc')).map(i=>i.v
 meetingTimes: Array.from(document.getElementsByName('editMeetingTime')).map(i=>i.value), 
 meetingBuses: Array.from(document.getElementsByName('editMeetingBus')).map(i=>i.checked), 
 dismissalLocs: Array.from(document.getElementsByName('editDismissalLoc')).map(i=>i.value), 
-dismissalTimes: Array.from(document.getElementsByName('dismissalTime')).map(i=>i.value), 
+dismissalTimes: Array.from(document.getElementsByName('editDismissalTime')).map(i=>i.value), 
 dismissalBuses: Array.from(document.getElementsByName('editDismissalBus')).map(i=>i.checked), 
 }; 
 
@@ -869,6 +870,9 @@ participants = participants.filter(p => commAttState.selectedMeets.includes(Stri
 if (commAttState.selectedDismissals.length > 0) {
 participants = participants.filter(p => commAttState.selectedDismissals.includes(String(p.dismissalLoc)));
 }
+if (commAttState.onlyUnpaired) {
+participants = participants.filter(p => !p.volPaired || p.volPaired.trim() === '');
+}
 
 if (commAttState.searchQuery) {
 const query = commAttState.searchQuery;
@@ -906,6 +910,16 @@ goneHomeList.innerHTML = goneHomeHtml || '<p class="text-[10px] text-gray-400 da
 document.getElementById('commAttNotCheckedCount').textContent = notCheckedCount;
 document.getElementById('commAttCheckedCount').textContent = checkedCount;
 document.getElementById('commAttGoneHomeCount').textContent = goneHomeCount;
+updateCommAttProgressUI(checkedCount, checkedCount + notCheckedCount);
+
+const markAllBtn = document.getElementById('commAttMarkAllBtn');
+if (markAllBtn) {
+if (isAdminAuthenticated && notCheckedCount > 0) {
+markAllBtn.classList.remove('hidden');
+} else {
+markAllBtn.classList.add('hidden');
+}
+}
 
 notCheckedList.scrollTop = scrollNC;
 checkedList.scrollTop = scrollC;
@@ -916,12 +930,6 @@ uiBindLongPress(el, () => {
 const name = el.getAttribute('data-name');
 const p = (commAttData.participants || []).find(x => x.name === name);
 if (p) {
- if (commAttState.searchQuery) {
-     commAttState.searchQuery = "";
-     document.getElementById('commAttSearchInput').value = "";
-     if (typeof toggleClearBtn === 'function') toggleClearBtn('commAttSearchInput');
-     renderCommAttLists();
- }
  showPersonInfo(p);
 }
 });
@@ -931,9 +939,112 @@ window.applyAllCollabRemoteFocus();
 }
 }
 
+function updateCommAttProgressUI(checked, activeTotal) {
+const bar = document.getElementById('commAttProgressBar');
+const txt = document.getElementById('commAttProgressText');
+const pct = activeTotal > 0 ? Math.round((checked / activeTotal) * 100) : 0;
+if (bar) {
+bar.style.width = `${pct}%`;
+bar.className = `h-full transition-all duration-300 rounded-full ${pct === 100 ? 'bg-emerald-500' : pct >= 50 ? 'bg-teal-500' : 'bg-blue-500'}`;
+}
+if (txt) {
+txt.textContent = `${checked}/${activeTotal} (${pct}%)`;
+}
+}
+
+function toggleCommAttUnpairedOnly() {
+commAttState.onlyUnpaired = !commAttState.onlyUnpaired;
+const chip = document.getElementById('commAttUnpairedChip');
+if (chip) {
+if (commAttState.onlyUnpaired) {
+chip.classList.remove('bg-white', 'dark:bg-zinc-800', 'text-gray-700', 'dark:text-gray-300', 'border-gray-300', 'dark:border-zinc-700');
+chip.classList.add('bg-red-600', 'text-white', 'border-red-600');
+} else {
+chip.classList.add('bg-white', 'dark:bg-zinc-800', 'text-gray-700', 'dark:text-gray-300', 'border-gray-300', 'dark:border-zinc-700');
+chip.classList.remove('bg-red-600', 'text-white', 'border-red-600');
+}
+}
+renderCommAttLists();
+}
+
+async function markAllFilteredChecked() {
+if (!isAdminAuthenticated) return requestAccess(null, () => markAllFilteredChecked());
+const juncture = commAttState.currentJuncture;
+if (!juncture) return;
+
+let participants = (commAttData.participants || []).filter(p => {
+const isGoneHome = commAttData.attendance['__GONE_HOME__'] && commAttData.attendance['__GONE_HOME__'][p.name] === true;
+const isChecked = commAttData.attendance[juncture] && commAttData.attendance[juncture][p.name] === true;
+if (isGoneHome || isChecked) return false;
+if (commAttState.selectedGroups.length > 0 && !commAttState.selectedGroups.includes(String(p.group))) return false;
+if (commAttState.selectedMeets.length > 0 && !commAttState.selectedMeets.includes(String(p.meetingLoc))) return false;
+if (commAttState.selectedDismissals.length > 0 && !commAttState.selectedDismissals.includes(String(p.dismissalLoc))) return false;
+if (commAttState.onlyUnpaired && p.volPaired && p.volPaired.trim() !== '') return false;
+if (commAttState.searchQuery) {
+const q = commAttState.searchQuery;
+const hit = p.name.toLowerCase().includes(q) || (p.group && String(p.group).toLowerCase().includes(q)) || (p.volPaired && p.volPaired.toLowerCase().includes(q));
+if (!hit) return false;
+}
+return true;
+});
+
+if (participants.length === 0) return;
+
+const ok = typeof window.showCustomConfirm === 'function'
+    ? await window.showCustomConfirm({
+        title: `Check ${participants.length} Trainee${participants.length === 1 ? '' : 's'}?`,
+        message: `Mark all ${participants.length} currently filtered trainees as Checked for "${juncture}"?`,
+        confirmText: 'Mark All Checked'
+    })
+    : confirm(`Mark all ${participants.length} filtered trainees as Checked?`);
+if (!ok) return;
+
+lastCommAttLocalChange = Date.now();
+if (!commAttData.attendance[juncture]) commAttData.attendance[juncture] = {};
+if (!pendingCommAttUpdates[juncture]) pendingCommAttUpdates[juncture] = {};
+
+const batchList = participants.map(p => {
+commAttData.attendance[juncture][p.name] = true;
+pendingCommAttUpdates[juncture][p.name] = true;
+return { name: p.name, status: true };
+});
+
+if (typeof window.collabSend === 'function') {
+window.collabSend({
+type: 'live:commAttendance',
+sheetUrl: currentCommAttSheetUrl,
+multipleUpdates: { [juncture]: batchList }
+});
+}
+
+renderCommAttLists();
+triggerSync();
+
+if (typeof window.showToast === 'function') {
+const undoNames = participants.map(p => p.name);
+window.showToast(`Marked ${undoNames.length} checked for ${juncture}`, 'success', {
+    undoLabel: 'Undo All',
+    onUndo: () => {
+        lastCommAttLocalChange = Date.now();
+        const revertList = undoNames.map(n => {
+            commAttData.attendance[juncture][n] = false;
+            pendingCommAttUpdates[juncture][n] = false;
+            return { name: n, status: false };
+        });
+        if (typeof window.collabSend === 'function') {
+            window.collabSend({ type: 'live:commAttendance', sheetUrl: currentCommAttSheetUrl, multipleUpdates: { [juncture]: revertList } });
+        }
+        renderCommAttLists();
+        triggerSync();
+    }
+});
+}
+}
+
 function generateCommAttCard(p, isChecked, isGoneHome) {
-const jsSafeName = p.name.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '&quot;');
-const htmlSafeName = p.name.replace(/"/g, '&quot;');
+const jsSafeName = window.escapeJsAttr(p.name);
+const htmlSafeName = window.escapeHtml(p.name);
+const cardId = window.safeDomId('comm-att-card', p.name);
 
 const caregiverBadge = p.caregivers > 0 ? `<span class="inline-flex shrink-0 items-center justify-center min-w-[16px] md:min-w-[20px] h-4 md:h-5 px-1 bg-red-500 rounded-full text-[9px] md:text-[11px] font-black text-white shadow-sm mt-px" title="${p.caregivers} Caregiver(s)">${p.caregivers > 1 ? p.caregivers + 'C' : 'C'}</span>` : '';
 
@@ -941,7 +1052,7 @@ let volHtml = '';
 if (p.volPaired) {
 const vols = p.volPaired.split(/[,|\n]+/).map(v => v.trim()).filter(v => v);
 if (vols.length > 0) {
-volHtml = vols.map(v => `<span class="text-[9px] md:text-[11px] text-teal-700 dark:text-teal-400 leading-tight font-bold bg-teal-50 dark:bg-teal-900/30 px-1.5 md:px-2 py-0.5 md:py-1 rounded border border-teal-200 dark:border-teal-800/50 whitespace-normal break-words w-fit max-w-full text-left"><i class="fa-solid fa-handshake-angle mr-1"></i>${v}</span>`).join('');
+volHtml = vols.map(v => `<span class="text-[9px] md:text-[11px] text-teal-700 dark:text-teal-400 leading-tight font-bold bg-teal-50 dark:bg-teal-900/30 px-1.5 md:px-2 py-0.5 md:py-1 rounded border border-teal-200 dark:border-teal-800/50 whitespace-normal break-words w-fit max-w-full text-left"><i class="fa-solid fa-handshake-angle mr-1"></i>${window.escapeHtml(v)}</span>`).join('');
 }
 } else if (!isGoneHome) {
 volHtml = `<span class="text-[9px] md:text-[11px] text-red-700 dark:text-red-400 leading-tight font-black bg-red-50 dark:bg-red-900/30 px-1.5 md:px-2 py-0.5 md:py-1 rounded border border-red-200 dark:border-red-800/50 whitespace-normal break-words w-fit max-w-full text-left uppercase"><i class="fa-solid fa-circle-exclamation mr-1"></i>Unpaired</span>`;
@@ -951,7 +1062,7 @@ let starBadge = '';
 if (p.extra && p.extra.t_one_on_one) {
 const oneOnOneRaw = String(p.extra.t_one_on_one).trim().toLowerCase();
 if (oneOnOneRaw !== '' && !['no', 'n', 'false', '0'].includes(oneOnOneRaw)) {
-starBadge = `<i class="fa-solid fa-star text-yellow-500 shrink-0 text-[10px] md:text-xs ml-1" title="1-1 Pairing Required: ${String(p.extra.t_one_on_one).replace(/"/g, '&quot;')}"></i>`;
+starBadge = `<i class="fa-solid fa-star text-yellow-500 shrink-0 text-[10px] md:text-xs ml-1" title="1-1 Pairing Required: ${window.escapeHtml(String(p.extra.t_one_on_one))}"></i>`;
 }
 }
 
@@ -961,33 +1072,33 @@ if (p.extra && p.extra.remark) {
 remarkContent = String(p.extra.remark).trim();
 }
 if (remarkContent) {
-remarksBadge = `<i class="fa-solid fa-note-sticky text-yellow-500 dark:text-yellow-400 shrink-0 text-xs ml-1 cursor-help" title="${remarkContent.replace(/"/g, '&quot;')}"></i>`;
+remarksBadge = `<i class="fa-solid fa-note-sticky text-yellow-500 dark:text-yellow-400 shrink-0 text-xs ml-1 cursor-help" title="${window.escapeHtml(remarkContent)}"></i>`;
 }
 
 let locHtml = '';
 if (p.meetingLoc || p.dismissalLoc) {
 locHtml = '<div class="flex flex-col gap-1 w-full mt-1 border-t border-gray-100 dark:border-zinc-700/60 pt-1.5">';
 if (p.meetingLoc) {
-locHtml += `<span class="text-[9px] md:text-[11px] text-blue-700 dark:text-blue-300 leading-tight bg-blue-50 dark:bg-blue-900/20 px-1.5 md:px-2 py-1 md:py-1.5 rounded whitespace-normal break-words w-full text-left"><i class="fa-solid fa-location-dot mr-1 text-blue-500 dark:text-blue-400"></i>Meeting: ${p.meetingLoc}</span>`;
+locHtml += `<span class="text-[9px] md:text-[11px] text-blue-700 dark:text-blue-300 leading-tight bg-blue-50 dark:bg-blue-900/20 px-1.5 md:px-2 py-1 md:py-1.5 rounded whitespace-normal break-words w-full text-left"><i class="fa-solid fa-location-dot mr-1 text-blue-500 dark:text-blue-400"></i>Meeting: ${window.escapeHtml(p.meetingLoc)}</span>`;
 }
 if (p.dismissalLoc) {
-locHtml += `<span class="text-[9px] md:text-[11px] text-purple-700 dark:text-purple-300 leading-tight bg-purple-50 dark:bg-purple-900/20 px-1.5 md:px-2 py-1 md:py-1.5 rounded whitespace-normal break-words w-full text-left"><i class="fa-solid fa-flag-checkered mr-1 text-purple-500 dark:text-purple-400"></i>Dismissal: ${p.dismissalLoc}</span>`;
+locHtml += `<span class="text-[9px] md:text-[11px] text-purple-700 dark:text-purple-300 leading-tight bg-purple-50 dark:bg-purple-900/20 px-1.5 md:px-2 py-1 md:py-1.5 rounded whitespace-normal break-words w-full text-left"><i class="fa-solid fa-flag-checkered mr-1 text-purple-500 dark:text-purple-400"></i>Dismissal: ${window.escapeHtml(p.dismissalLoc)}</span>`;
 }
 locHtml += '</div>';
 }
 
-const groupBadge = p.group ? `<span class="bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900/40 dark:text-orange-300 dark:border-orange-800 border px-1.5 md:px-2 py-0.5 md:py-1 rounded font-black text-[9px] md:text-[11px] uppercase shadow-sm whitespace-nowrap">Grp ${p.group}</span>` : '';
+const groupBadge = p.group ? `<span class="bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900/40 dark:text-orange-300 dark:border-orange-800 border px-1.5 md:px-2 py-0.5 md:py-1 rounded font-black text-[9px] md:text-[11px] uppercase shadow-sm whitespace-nowrap">Grp ${window.escapeHtml(p.group)}</span>` : '';
 
 const homeBtnClass = isGoneHome ? 'bg-blue-500 text-white border-blue-600 shadow-inner' : 'bg-gray-100 dark:bg-zinc-800 text-gray-500 dark:text-gray-400 border-gray-200 dark:border-zinc-700 hover:text-blue-500 dark:hover:text-blue-400 hover:border-blue-500';
 const checkBtnClass = isChecked ? 'bg-green-500 border-green-600 text-white shadow-inner' : 'bg-gray-50 dark:bg-black border-gray-300 dark:border-zinc-600 text-transparent';
 
 return `
-<div id="comm-att-card-${p.name.replace(/[^a-zA-Z0-9]/g, '')}" 
+<div id="${cardId}" 
 data-name="${htmlSafeName}"
 class="comm-att-card relative bg-white dark:bg-zinc-900 p-2 md:p-3 rounded border border-gray-200 dark:border-zinc-700 shadow-sm transition-all duration-300 flex flex-col gap-1.5 md:gap-2 select-none active:scale-95 cursor-pointer hover:border-teal-500" 
 onclick="toggleCommAttStatus('${jsSafeName}', ${!isChecked}, event)">
 <div class="flex items-start gap-1.5 md:gap-2 w-full">
-<span class="font-extrabold text-xs md:text-sm text-gray-900 dark:text-white leading-tight break-words">${p.name}</span>
+<span class="font-extrabold text-xs md:text-sm text-gray-900 dark:text-white leading-tight break-words">${htmlSafeName}</span>
 ${starBadge}
 ${remarksBadge}
 ${caregiverBadge}
@@ -1020,7 +1131,7 @@ const juncture = commAttState.currentJuncture;
 const isGoneHome = commAttData.attendance['__GONE_HOME__'] && commAttData.attendance['__GONE_HOME__'][p.name] === true;
 const isChecked = juncture && commAttData.attendance[juncture] ? commAttData.attendance[juncture][p.name] === true : false;
 
-const cardId = `comm-att-card-${p.name.replace(/[^a-zA-Z0-9]/g, '')}`;
+const cardId = window.safeDomId('comm-att-card', p.name);
 clearPendingCardTimer(commAttCardTimers, cardId);
 const existingCard = document.getElementById(cardId);
 removeDuplicateCardNodes(cardId, existingCard);
@@ -1118,12 +1229,6 @@ if (card) {
 uiBindLongPress(card, () => {
 const pObj = (commAttData.participants || []).find(x => x.name === p.name);
 if (pObj) {
- if (commAttState.searchQuery) {
-     commAttState.searchQuery = "";
-     document.getElementById('commAttSearchInput').value = "";
-     if (typeof toggleClearBtn === 'function') toggleClearBtn('commAttSearchInput');
-     renderCommAttLists();
- }
  showPersonInfo(pObj);
 }
 });
@@ -1169,6 +1274,7 @@ globalUnpairedCount++;
 if (commAttState.selectedGroups.length > 0 && !commAttState.selectedGroups.includes(String(p.group))) return;
 if (commAttState.selectedMeets.length > 0 && !commAttState.selectedMeets.includes(String(p.meetingLoc))) return;
 if (commAttState.selectedDismissals.length > 0 && !commAttState.selectedDismissals.includes(String(p.dismissalLoc))) return;
+if (commAttState.onlyUnpaired && p.volPaired && p.volPaired.trim() !== '') return;
 
 if (isGoneHome) gh++;
 else if (isChecked) c++;
@@ -1178,7 +1284,14 @@ else nc++;
 document.getElementById('commAttNotCheckedCount').textContent = nc;
 document.getElementById('commAttCheckedCount').textContent = c;
 document.getElementById('commAttGoneHomeCount').textContent = gh;
+updateCommAttProgressUI(c, c + nc);
 updateUnpairedNotification(globalUnpairedCount);
+
+const markAllBtn = document.getElementById('commAttMarkAllBtn');
+if (markAllBtn) {
+if (isAdminAuthenticated && nc > 0) markAllBtn.classList.remove('hidden');
+else markAllBtn.classList.add('hidden');
+}
 
 ['commAttNotCheckedList', 'commAttCheckedList', 'commAttGoneHomeList'].forEach(id => {
 const el = document.getElementById(id);
@@ -1201,7 +1314,7 @@ executeCommAttSync();
 }, 250);
 }
 
-function toggleCommAttStatus(name, forceState, e) {
+function toggleCommAttStatus(name, forceState, e, skipUndoToast = false) {
 if(e) e.stopPropagation();
 
 lastCommAttLocalChange = Date.now();
@@ -1228,7 +1341,7 @@ document.getElementById('commAttSearchInput').value = "";
 if (typeof toggleClearBtn === 'function') toggleClearBtn('commAttSearchInput');
 renderCommAttLists();
 setTimeout(() => {
- const cardNode = document.getElementById(`comm-att-card-${name.replace(/[^a-zA-Z0-9]/g, '')}`);
+ const cardNode = document.getElementById(window.safeDomId('comm-att-card', name));
  if (cardNode) {
      scrollCardIntoViewLocally(cardNode);
      const isGoneHome = commAttData.attendance['__GONE_HOME__'] && commAttData.attendance['__GONE_HOME__'][name] === true;
@@ -1240,9 +1353,16 @@ setTimeout(() => {
 updateCommAttCardDOM(name, false);
 }
 triggerSync();
+
+if (!skipUndoToast && typeof window.showToast === 'function') {
+window.showToast(`${name} marked ${forceState ? 'Checked' : 'Not Checked'}`, forceState ? 'success' : 'info', {
+    undoLabel: 'Undo',
+    onUndo: () => toggleCommAttStatus(name, !forceState, null, true)
+});
+}
 }
 
-function toggleGoneHomeStatus(name, forceState, e) {
+function toggleGoneHomeStatus(name, forceState, e, skipUndoToast = false) {
 if(e) e.stopPropagation();
 
 lastCommAttLocalChange = Date.now();
@@ -1269,7 +1389,7 @@ document.getElementById('commAttSearchInput').value = "";
 if (typeof toggleClearBtn === 'function') toggleClearBtn('commAttSearchInput');
 renderCommAttLists();
 setTimeout(() => {
- const cardNode = document.getElementById(`comm-att-card-${name.replace(/[^a-zA-Z0-9]/g, '')}`);
+ const cardNode = document.getElementById(window.safeDomId('comm-att-card', name));
  if (cardNode) {
      scrollCardIntoViewLocally(cardNode);
      const isChecked = juncture && commAttData.attendance[juncture] ? commAttData.attendance[juncture][name] === true : false;
@@ -1281,6 +1401,13 @@ setTimeout(() => {
 updateCommAttCardDOM(name, false);
 }
 triggerSync();
+
+if (!skipUndoToast && typeof window.showToast === 'function') {
+window.showToast(`${name} ${forceState ? 'marked Gone Home' : 'returned from Gone Home'}`, 'info', {
+    undoLabel: 'Undo',
+    onUndo: () => toggleGoneHomeStatus(name, !forceState, null, true)
+});
+}
 }
 
 function generateColumnText(columnType) {
@@ -1432,8 +1559,15 @@ textSpan.textContent = "Error";
 }
 }
 
-function promptNewCommJuncture() {
-const name = prompt("Enter new juncture name (e.g. Morning Assembly):");
+async function promptNewCommJuncture() {
+const name = typeof window.showCustomPrompt === 'function'
+    ? await window.showCustomPrompt({
+        title: 'Add Attendance Juncture',
+        message: 'Create a new checkpoint column (e.g. Morning Assembly, Lunch).',
+        placeholder: 'Juncture name...',
+        confirmText: 'Add Juncture'
+    })
+    : prompt("Enter new juncture name (e.g. Morning Assembly):");
 if (!name || !name.trim()) return;
 
 lastCommAttLocalChange = Date.now();
@@ -1450,21 +1584,31 @@ renderCommAttFilters();
 renderCommAttJunctures();
 showFlashMessage('commGlobalStatus', "Juncture added.", 'success');
 } else {
-alert(res.message);
+if (typeof window.showToast === 'function') window.showToast(res.message || 'Failed to add juncture', 'error');
+else alert(res.message);
 }
 });
 }
 
-function promptDeleteCommJuncture() {
+async function promptDeleteCommJuncture() {
 const juncture = document.getElementById('commAttJunctureSelect').value;
 if (!juncture) return;
 
 if (juncture === "Meeting") {
-alert("The default 'Meeting' juncture cannot be deleted.");
+if (typeof window.showToast === 'function') window.showToast("The default 'Meeting' juncture cannot be deleted.", 'error');
+else alert("The default 'Meeting' juncture cannot be deleted.");
 return;
 }
 
-if (!confirm(`Are you sure you want to delete the juncture "${juncture}"?`)) return;
+const ok = typeof window.showCustomConfirm === 'function'
+    ? await window.showCustomConfirm({
+        title: 'Delete Juncture?',
+        message: `Are you sure you want to delete the juncture "${juncture}"? This removes the column from the sheet.`,
+        confirmText: 'Delete',
+        destructive: true
+    })
+    : confirm(`Are you sure you want to delete the juncture "${juncture}"?`);
+if (!ok) return;
 
 lastCommAttLocalChange = Date.now();
 const overlay = document.getElementById('commAttLoadingOverlay');
@@ -1480,7 +1624,8 @@ renderCommAttFilters();
 renderCommAttJunctures();
 showFlashMessage('commGlobalStatus', "Juncture deleted.", 'success');
 } else {
-alert(res.message);
+if (typeof window.showToast === 'function') window.showToast(res.message || 'Failed to delete juncture', 'error');
+else alert(res.message);
 }
 });
 }
@@ -1525,7 +1670,10 @@ setBusSyncBtnState('error');
 function startCommAttPolling() {
 if (commAttPollInterval) clearInterval(commAttPollInterval);
 
+// Safety-net poller: paused automatically whenever WebSocket is connected!
 commAttPollInterval = setInterval(() => {
+if (window.LiveSync && window.LiveSync.isWebSocketConnected) return;
+if (document.hidden) return;
 const view = document.getElementById('view-comm-attendance');
 if (!view || view.classList.contains('hidden')) return;
 
@@ -1711,19 +1859,25 @@ document.getElementById('busFilterSelect').value = newBusName;
 renderBusLists();
 }
 
-function removeBusOption() {
+async function removeBusOption() {
 const juncture = busState.currentJuncture;
 const filterBus = document.getElementById('busFilterSelect').value;
 
 if (!juncture) return;
 if (filterBus === 'ALL') {
-alert("Please select a specific bus from the dropdown to remove.");
+showFlashMessage('busGlobalStatus', 'Please select a specific bus from the dropdown to remove.', 'error');
 return;
 }
 
-if (!confirm(`Are you sure you want to remove ${filterBus}? All trainees assigned to this bus will be unassigned.`)) {
-return;
-}
+const ok = typeof window.showCustomConfirm === 'function'
+    ? await window.showCustomConfirm({
+        title: `Remove ${filterBus}?`,
+        message: `All trainees assigned to ${filterBus} will be unassigned.`,
+        confirmText: 'Remove Bus',
+        destructive: true
+    })
+    : confirm(`Are you sure you want to remove ${filterBus}? All trainees assigned to this bus will be unassigned.`);
+if (!ok) return;
 
 busState.busOptions = busState.busOptions.filter(b => b !== filterBus);
 if (busState.busOptions.length === 0) busState.busOptions = ['Bus 1'];
@@ -1879,12 +2033,6 @@ uiBindLongPress(el, () => {
 const name = el.getAttribute('data-name');
 const p = (commAttData.participants || []).find(x => x.name === name);
 if (p) {
- if (busState.searchQuery) {
-     busState.searchQuery = "";
-     document.getElementById('busSearchInput').value = "";
-     if (typeof toggleClearBtn === 'function') toggleClearBtn('busSearchInput');
-     renderBusLists();
- }
  showPersonInfo(p);
 }
 });
@@ -1895,14 +2043,15 @@ window.applyAllCollabRemoteFocus();
 }
 
 function generateBusCard(p, isBoarded, assignedBus) {
-const jsSafeName = p.name.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '&quot;');
-const htmlSafeName = p.name.replace(/"/g, '&quot;');
+const jsSafeName = window.escapeJsAttr(p.name);
+const htmlSafeName = window.escapeHtml(p.name);
+const cardId = window.safeDomId('bus-att-card', p.name);
 
 let volHtml = '';
 if (p.volPaired) {
 const vols = p.volPaired.split(/[,|\n]+/).map(v => v.trim()).filter(v => v);
 if (vols.length > 0) {
-volHtml = vols.map(v => `<span class="text-[9px] text-teal-700 dark:text-teal-400 font-bold bg-teal-50 dark:bg-teal-900/30 px-1 py-0.5 rounded border border-teal-200 dark:border-teal-800/50 break-words w-fit"><i class="fa-solid fa-handshake-angle mr-1"></i>${v}</span>`).join('');
+volHtml = vols.map(v => `<span class="text-[9px] text-teal-700 dark:text-teal-400 font-bold bg-teal-50 dark:bg-teal-900/30 px-1 py-0.5 rounded border border-teal-200 dark:border-teal-800/50 break-words w-fit"><i class="fa-solid fa-handshake-angle mr-1"></i>${window.escapeHtml(v)}</span>`).join('');
 }
 } else {
 volHtml = `<span class="text-[9px] text-red-700 dark:text-red-400 font-black bg-red-50 dark:bg-red-900/30 px-1 py-0.5 rounded border border-red-200 dark:border-red-800/50 break-words w-fit uppercase">Unpaired</span>`;
@@ -1910,15 +2059,15 @@ volHtml = `<span class="text-[9px] text-red-700 dark:text-red-400 font-black bg-
 
 const checkBtnClass = isBoarded ? 'bg-green-500 border-green-600 text-white shadow-inner' : 'bg-gray-50 dark:bg-black border-gray-300 dark:border-zinc-600 text-transparent';
 
-let busBadge = isBoarded ? `<span class="text-[10px] font-black uppercase text-yellow-800 dark:text-yellow-400 bg-yellow-100 dark:bg-yellow-900/50 px-1.5 py-0.5 rounded border border-yellow-300 dark:border-yellow-700">${assignedBus}</span>` : '';
+let busBadge = isBoarded ? `<span class="text-[10px] font-black uppercase text-yellow-800 dark:text-yellow-400 bg-yellow-100 dark:bg-yellow-900/50 px-1.5 py-0.5 rounded border border-yellow-300 dark:border-yellow-700">${window.escapeHtml(assignedBus)}</span>` : '';
 
 return `
-<div id="bus-att-card-${p.name.replace(/[^a-zA-Z0-9]/g, '')}" 
+<div id="${cardId}" 
 data-name="${htmlSafeName}"
 class="bus-att-card relative bg-white dark:bg-zinc-900 p-2 rounded border border-gray-200 dark:border-zinc-700 shadow-sm transition-all duration-300 flex flex-col gap-1.5 select-none active:scale-95 cursor-pointer hover:border-yellow-500" 
 onclick="toggleBusStatus('${jsSafeName}', ${!isBoarded}, event)">
 <div class="flex items-start justify-between gap-1 w-full">
-<span class="font-extrabold text-xs text-gray-900 dark:text-white leading-tight break-words">${p.name}</span>
+<span class="font-extrabold text-xs text-gray-900 dark:text-white leading-tight break-words">${htmlSafeName}</span>
 <div class="shrink-0 flex items-center gap-1.5">
 ${busBadge}
 <div class="w-6 h-6 rounded flex items-center justify-center border transition-colors ${checkBtnClass}">
@@ -1941,7 +2090,7 @@ const filterBus = filterSelect.value;
 const currentBus = commAttData.busAttendance[juncture] ? commAttData.busAttendance[juncture][p.name] : "";
 const isBoarded = !!currentBus;
 
-const cardId = `bus-att-card-${p.name.replace(/[^a-zA-Z0-9]/g, '')}`;
+const cardId = window.safeDomId('bus-att-card', p.name);
 clearPendingCardTimer(busCardTimers, cardId);
 const existingCard = document.getElementById(cardId);
 removeDuplicateCardNodes(cardId, existingCard);
@@ -2101,7 +2250,7 @@ document.getElementById('busSearchInput').value = "";
 if (typeof toggleClearBtn === 'function') toggleClearBtn('busSearchInput');
 renderBusLists();
 setTimeout(() => {
- const cardNode = document.getElementById(`bus-att-card-${name.replace(/[^a-zA-Z0-9]/g, '')}`);
+ const cardNode = document.getElementById(window.safeDomId('bus-att-card', name));
  if (cardNode) {
      scrollCardIntoViewLocally(cardNode);
      setTimeout(() => {
@@ -2119,8 +2268,15 @@ function setBusSyncBtnState(state) {
 setCommAttBtnState(state);
 }
 
-function promptNewBusJuncture() {
-const name = prompt("Enter new custom bus location:");
+async function promptNewBusJuncture() {
+const name = typeof window.showCustomPrompt === 'function'
+    ? await window.showCustomPrompt({
+        title: 'Add Bus Location',
+        message: 'Create a custom bus boarding tracker column.',
+        placeholder: 'e.g. Zoo Entrance',
+        confirmText: 'Add Location'
+    })
+    : prompt("Enter new custom bus location:");
 if (!name || !name.trim()) return;
 
 lastCommAttLocalChange = Date.now();
@@ -2134,17 +2290,26 @@ commAttData = res;
 ensureMeetingJuncture();
 busState.currentJuncture = name.trim();
 renderBusJunctures();
+showFlashMessage('busGlobalStatus', 'Bus location added.', 'success');
 } else {
-alert(res.message);
+showFlashMessage('busGlobalStatus', res.message || 'Failed to add bus location.', 'error');
 }
 });
 }
 
-function promptDeleteBusJuncture() {
+async function promptDeleteBusJuncture() {
 const juncture = busState.currentJuncture;
 if (!juncture) return;
 
-if (!confirm(`Are you sure you want to delete the bus tracking for "${juncture}"?`)) return;
+const ok = typeof window.showCustomConfirm === 'function'
+    ? await window.showCustomConfirm({
+        title: 'Delete Bus Tracking?',
+        message: `Are you sure you want to delete the bus tracking column for "${juncture}"?`,
+        confirmText: 'Delete',
+        destructive: true
+    })
+    : confirm(`Are you sure you want to delete the bus tracking for "${juncture}"?`);
+if (!ok) return;
 
 lastCommAttLocalChange = Date.now();
 const overlay = document.getElementById('busLoadingOverlay');
@@ -2156,8 +2321,9 @@ if (res.success) {
 commAttData = res;
 ensureMeetingJuncture();
 renderBusJunctures();
+showFlashMessage('busGlobalStatus', 'Bus location deleted.', 'success');
 } else {
-alert(res.message);
+showFlashMessage('busGlobalStatus', res.message || 'Failed to delete bus location.', 'error');
 }
 });
 }
@@ -2279,7 +2445,7 @@ updatedBusNames.add(item.name);
 }
 
 updatedAttendanceNames.forEach(name => {
-const existingCard = document.getElementById(`comm-att-card-${name.replace(/[^a-zA-Z0-9]/g, '')}`);
+const existingCard = document.getElementById(window.safeDomId('comm-att-card', name));
 if (existingCard) {
 updateCommAttCardDOM(name, true);
 } else {
@@ -2293,7 +2459,7 @@ updateCommAttCountsDOM();
 const busModal = document.getElementById('busTrackerModal');
 if (busModal && !busModal.classList.contains('hidden') && updatedBusNames.size > 0) {
 updatedBusNames.forEach(name => {
-const existingBusCard = document.getElementById(`bus-att-card-${name.replace(/[^a-zA-Z0-9]/g, '')}`);
+const existingBusCard = document.getElementById(window.safeDomId('bus-att-card', name));
 if (existingBusCard) {
 updateBusCardDOM(name, true);
 } else {
@@ -2416,7 +2582,7 @@ let p = commAttData.participants.find(x => x.name.toLowerCase().trim() === normN
 if (attVal === 'n' || attVal === '') {
 if (p) {
 commAttData.participants = commAttData.participants.filter(x => x.name.toLowerCase().trim() !== normName);
-const cardId = `comm-att-card-${p.name.replace(/[^a-zA-Z0-9]/g, '')}`;
+const cardId = window.safeDomId('comm-att-card', p.name);
 clearPendingCardTimer(commAttCardTimers, cardId);
 renderCommAttFilters();
 renderCommAttLists();
@@ -2532,14 +2698,17 @@ renderBusLists();
 }
 });
 
-// 7. Live Admin Dashboard Outing Stats Update
-window.collabOn('delta:outingDetails', (msg) => {
-if (!msg.sheetUrl || !msg.details || !Array.isArray(currentSheetList)) return;
+// 7. Live Admin Dashboard Outing Stats Update (handles both state:outingStats and delta:outingDetails)
+const handleOutingStatsPush = (msg) => {
+const statsPayload = msg && (msg.statsData || msg.details);
+if (!msg || !msg.sheetUrl || !statsPayload || !Array.isArray(currentSheetList)) return;
 const idx = currentSheetList.findIndex(item => item.sheetUrl === msg.sheetUrl);
 if (idx > -1 && document.getElementById(`stats-${idx}`)) {
-renderOutingStatsIntoCard(msg.details, idx);
+renderOutingStatsIntoCard(statsPayload, idx);
 }
-});
+};
+window.collabOn('state:outingStats', handleOutingStatsPush);
+window.collabOn('delta:outingDetails', handleOutingStatsPush);
 
 // 8. Reconnect / Wake Sync
 window.collabOn('collab:reconnected', () => {
