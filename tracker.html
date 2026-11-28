@@ -123,36 +123,36 @@ theme: { extend: { colors: { primary: '#3b82f6' } } }
 </div>
 
 <!-- Not Checked -->
-<div class="flex-none w-[45%] min-w-[150px] md:w-auto md:flex-1 flex flex-col border-r border-gray-200 dark:border-zinc-800 bg-red-50/50 dark:bg-red-900/10">
-<div class="flex justify-between items-center bg-red-100 dark:bg-red-900/50 border-b border-red-200 dark:border-red-800 px-3 py-0.5 shrink-0">
-<h4 class="font-black text-[9px] md:text-xs uppercase tracking-wide text-red-800 dark:text-red-300">Not Checked (<span id="commAttNotCheckedCount">0</span>)</h4>
-<div class="flex gap-2 items-center">
-<button onclick="copyColumnData('notChecked')" class="text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-xs"></i></button>
-<button onclick="shareColumnData('notChecked')" class="text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-xs"></i></button>
+<div class="flex-none w-[45%] min-w-[165px] md:w-auto md:flex-1 flex flex-col border-r border-gray-200 dark:border-zinc-800 bg-red-50/50 dark:bg-red-900/10">
+<div class="flex justify-between items-center gap-1 bg-red-100 dark:bg-red-900/50 border-b border-red-200 dark:border-red-800 px-2.5 md:px-3 py-1.5 shrink-0">
+<h4 class="font-black text-xs sm:text-sm md:text-base uppercase tracking-wide text-red-800 dark:text-red-300 truncate">Not Checked (<span id="commAttNotCheckedCount">0</span>)</h4>
+<div class="flex gap-2 items-center shrink-0">
+<button onclick="copyColumnData('notChecked')" aria-label="Copy Not Checked List" class="text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-sm"></i></button>
+<button onclick="shareColumnData('notChecked')" aria-label="Share Not Checked List" class="text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-sm"></i></button>
 </div>
 </div>
 <div id="commAttNotCheckedList" class="flex-grow overflow-y-auto p-2 custom-scrollbar pb-32 space-y-2"></div>
 </div>
 
 <!-- Checked -->
-<div class="flex-none w-[45%] min-w-[150px] md:w-auto md:flex-1 flex flex-col border-r border-gray-200 dark:border-zinc-800 bg-green-50/50 dark:bg-green-900/10">
-<div class="flex justify-between items-center bg-green-100 dark:bg-green-900/50 border-b border-green-200 dark:border-green-800 px-3 py-0.5 shrink-0">
-<h4 class="font-black text-[9px] md:text-xs uppercase tracking-wide text-green-800 dark:text-green-300">Checked (<span id="commAttCheckedCount">0</span>)</h4>
-<div class="flex gap-2 items-center">
-<button onclick="copyColumnData('checked')" class="text-green-600 dark:text-green-400 hover:text-green-800 dark:hover:text-green-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-xs"></i></button>
-<button onclick="shareColumnData('checked')" class="text-green-600 dark:text-green-400 hover:text-green-800 dark:hover:text-green-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-xs"></i></button>
+<div class="flex-none w-[45%] min-w-[165px] md:w-auto md:flex-1 flex flex-col border-r border-gray-200 dark:border-zinc-800 bg-green-50/50 dark:bg-green-900/10">
+<div class="flex justify-between items-center gap-1 bg-green-100 dark:bg-green-900/50 border-b border-green-200 dark:border-green-800 px-2.5 md:px-3 py-1.5 shrink-0">
+<h4 class="font-black text-xs sm:text-sm md:text-base uppercase tracking-wide text-green-800 dark:text-green-300 truncate">Checked (<span id="commAttCheckedCount">0</span>)</h4>
+<div class="flex gap-2 items-center shrink-0">
+<button onclick="copyColumnData('checked')" aria-label="Copy Checked List" class="text-green-600 dark:text-green-400 hover:text-green-800 dark:hover:text-green-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-sm"></i></button>
+<button onclick="shareColumnData('checked')" aria-label="Share Checked List" class="text-green-600 dark:text-green-400 hover:text-green-800 dark:hover:text-green-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-sm"></i></button>
 </div>
 </div>
 <div id="commAttCheckedList" class="flex-grow overflow-y-auto p-2 custom-scrollbar pb-32 space-y-2"></div>
 </div>
 
 <!-- Gone Home -->
-<div class="flex-none w-[45%] min-w-[150px] md:w-auto md:flex-1 flex flex-col bg-blue-50/50 dark:bg-blue-900/10">
-<div class="flex justify-between items-center bg-blue-100 dark:bg-blue-900/50 border-b border-blue-200 dark:border-blue-800 px-3 py-0.5 shrink-0">
-<h4 class="font-black text-[9px] md:text-xs uppercase tracking-wide text-blue-800 dark:text-blue-300">Gone Home (<span id="commAttGoneHomeCount">0</span>)</h4>
-<div class="flex gap-2 items-center">
-<button onclick="copyColumnData('goneHome')" class="text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-xs"></i></button>
-<button onclick="shareColumnData('goneHome')" class="text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-xs"></i></button>
+<div class="flex-none w-[45%] min-w-[165px] md:w-auto md:flex-1 flex flex-col bg-blue-50/50 dark:bg-blue-900/10">
+<div class="flex justify-between items-center gap-1 bg-blue-100 dark:bg-blue-900/50 border-b border-blue-200 dark:border-blue-800 px-2.5 md:px-3 py-1.5 shrink-0">
+<h4 class="font-black text-xs sm:text-sm md:text-base uppercase tracking-wide text-blue-800 dark:text-blue-300 truncate">Gone Home (<span id="commAttGoneHomeCount">0</span>)</h4>
+<div class="flex gap-2 items-center shrink-0">
+<button onclick="copyColumnData('goneHome')" aria-label="Copy Gone Home List" class="text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-sm"></i></button>
+<button onclick="shareColumnData('goneHome')" aria-label="Share Gone Home List" class="text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-sm"></i></button>
 </div>
 </div>
 <div id="commAttGoneHomeList" class="flex-grow overflow-y-auto p-2 custom-scrollbar pb-32 space-y-2"></div>
@@ -239,12 +239,12 @@ navigateTo('./');
 </div>
 
 <div class="flex-1 flex flex-col border-r border-gray-200 dark:border-zinc-800 bg-red-50/50 dark:bg-red-900/10 min-w-0">
- <div class="bg-red-100 dark:bg-red-900/50 border-b border-red-200 dark:border-red-800 p-2 md:px-3 shrink-0 flex flex-col justify-start min-h-[64px]">
-     <div class="flex justify-between items-center w-full mt-0.5">
-         <h4 class="font-black text-[10px] md:text-xs uppercase tracking-wide text-red-800 dark:text-red-300 truncate">Not Boarded (<span id="busNotBoardedCount">0</span>)</h4>
+ <div class="bg-red-100 dark:bg-red-900/50 border-b border-red-200 dark:border-red-800 p-2 md:px-3 shrink-0 flex flex-col justify-start min-h-[70px]">
+     <div class="flex justify-between items-center gap-1 w-full mt-0.5">
+         <h4 class="font-black text-xs sm:text-sm md:text-base uppercase tracking-wide text-red-800 dark:text-red-300 truncate">Not Boarded (<span id="busNotBoardedCount">0</span>)</h4>
          <div class="flex gap-2 items-center shrink-0">
-             <button onclick="copyBusColumnData('notBoarded')" class="text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-xs"></i></button>
-             <button onclick="shareBusColumnData('notBoarded')" class="text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-xs"></i></button>
+             <button onclick="copyBusColumnData('notBoarded')" aria-label="Copy Not Boarded List" class="text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-sm"></i></button>
+             <button onclick="shareBusColumnData('notBoarded')" aria-label="Share Not Boarded List" class="text-red-600 dark:text-red-400 hover:text-red-800 dark:hover:text-red-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-sm"></i></button>
          </div>
      </div>
  </div>
@@ -252,12 +252,12 @@ navigateTo('./');
 </div>
 
 <div class="flex-1 flex flex-col bg-green-50/50 dark:bg-green-900/10 min-w-0">
- <div class="bg-green-100 dark:bg-green-900/50 border-b border-green-200 dark:border-green-800 p-2 shrink-0 flex flex-col justify-start gap-1.5 min-h-[64px]">
-     <div class="flex justify-between items-center w-full mt-0.5">
-         <h4 class="font-black text-[10px] md:text-xs uppercase tracking-wide text-green-800 dark:text-green-300 shrink-0 truncate">Boarded (<span id="busBoardedCount">0</span>)</h4>
+ <div class="bg-green-100 dark:bg-green-900/50 border-b border-green-200 dark:border-green-800 p-2 md:px-3 shrink-0 flex flex-col justify-start gap-1.5 min-h-[70px]">
+     <div class="flex justify-between items-center gap-1 w-full mt-0.5">
+         <h4 class="font-black text-xs sm:text-sm md:text-base uppercase tracking-wide text-green-800 dark:text-green-300 truncate">Boarded (<span id="busBoardedCount">0</span>)</h4>
          <div class="flex items-center gap-2 shrink-0">
-             <button onclick="copyBusColumnData('boarded')" class="text-green-600 dark:text-green-400 hover:text-green-800 dark:hover:text-green-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-xs"></i></button>
-             <button onclick="shareBusColumnData('boarded')" class="text-green-600 dark:text-green-400 hover:text-green-800 dark:hover:text-green-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-xs"></i></button>
+             <button onclick="copyBusColumnData('boarded')" aria-label="Copy Boarded List" class="text-green-600 dark:text-green-400 hover:text-green-800 dark:hover:text-green-300 transition-colors py-0" title="Copy List"><i class="fa-regular fa-copy text-sm"></i></button>
+             <button onclick="shareBusColumnData('boarded')" aria-label="Share Boarded List" class="text-green-600 dark:text-green-400 hover:text-green-800 dark:hover:text-green-300 transition-colors py-0" title="Share List"><i class="fa-solid fa-share-nodes text-sm"></i></button>
          </div>
      </div>
      <div class="flex items-center gap-1 w-full justify-between">
